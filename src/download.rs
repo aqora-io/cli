@@ -1,5 +1,4 @@
 use crate::{
-    compress::decompress,
     error::{self, Result},
     graphql_client::GraphQLClient,
     progress_bar::{self, TempProgressStyle},
@@ -68,51 +67,6 @@ async fn write_s3_response(
     }));
     tokio::io::copy_buf(&mut response.body.into_async_read(), &mut writer).await?;
     writer.flush().await?;
-    Ok(())
-}
-
-pub async fn download_archive(
-    client: &GraphQLClient,
-    url: Url,
-    dir: impl AsRef<Path>,
-    pb: &ProgressBar,
-) -> Result<()> {
-    tokio::fs::create_dir_all(&dir).await.map_err(|e| {
-        error::user(
-            &format!(
-                "Failed to create directory {}: {}",
-                dir.as_ref().display(),
-                e
-            ),
-            "Please make sure you have permission to create directories in this directory",
-        )
-    })?;
-
-    let response = client.s3_get(url).await?;
-
-    let filename = response
-        .content_disposition
-        .as_ref()
-        .map(|s| content_disposition::parse_content_disposition(s))
-        .and_then(|cd| cd.filename_full())
-        .ok_or_else(|| error::system("No filename found for download", ""))?;
-    let tar_dir = tempfile::TempDir::new().map_err(|e| {
-        error::user(
-            &format!("Failed to create temporary file: {e}"),
-            "Please make sure you have permission to create files in this directory",
-        )
-    })?;
-    let tar_path = tar_dir.path().join(filename);
-
-    let tar_file = tokio::fs::File::create(&tar_path).await?;
-    write_s3_response(response, tar_file, pb).await?;
-
-    decompress(tar_path, &dir, pb).await.map_err(|e| {
-        error::user(
-            &format!("Failed to decompress data: {e}"),
-            "Please make sure you have permission to create files in this directory",
-        )
-    })?;
     Ok(())
 }
 

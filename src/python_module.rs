@@ -5,7 +5,6 @@ use aqora_client::{
     s3::S3Range,
     Client, ClientOptions,
 };
-use aqora_runner::pipeline::{LayerEvaluation, PipelineConfig};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use pyo3::{
@@ -944,8 +943,6 @@ pub fn aqora(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     use qio::{QuantumProgramResultSerializationFormat, QuantumProgramSerializationFormat};
 
     m.add_function(wrap_pyfunction!(main, m)?)?;
-    m.add_class::<PipelineConfig>()?;
-    m.add_class::<LayerEvaluation>()?;
     m.add_class::<PyClient>()?;
     m.add_class::<PyViewerAuthorization>()?;
     m.add_class::<PyStoreCredentials>()?;

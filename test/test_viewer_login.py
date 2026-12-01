@@ -205,9 +205,9 @@ async def test_clears_the_link_when_the_viewer_does_not_sign_in(marimo):
 async def test_forwards_the_scope_and_the_timeout(marimo):
     client = FakeClient()
 
-    await viewer_login(["viewer", "submissions"], client=client, timeout=1.5)
+    await viewer_login(["viewer", "read:storage"], client=client, timeout=1.5)
 
-    assert client.scopes == [["viewer", "submissions"]]
+    assert client.scopes == [["viewer", "read:storage"]]
     assert client.authorization.timeouts == [1.5]
 
 

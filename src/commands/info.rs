@@ -1,12 +1,10 @@
 use crate::{
     commands::{version::python_version, GlobalArgs},
-    dirs::locate_uv,
     error::Result,
     manifest::manifest_version,
 };
 use clap::Args;
 use graphql_client::GraphQLQuery;
-use indicatif::ProgressBar;
 use pyo3::{prelude::PyAnyMethods, Python};
 use serde::Serialize;
 use std::env::{args, current_exe};
@@ -34,7 +32,6 @@ pub async fn get_viewer_info(global: &GlobalArgs) -> Result<viewer_info::ViewerI
 pub struct Info;
 
 pub async fn info(_: Info, global: GlobalArgs) -> Result<()> {
-    let _ = global.opt_init_venv(&ProgressBar::hidden()).await?;
     let python_prefix = Python::attach(|py| {
         py.import(pyo3::intern!(py, "sys"))
             .and_then(|sys| sys.getattr(pyo3::intern!(py, "prefix")))
@@ -50,17 +47,6 @@ pub async fn info(_: Info, global: GlobalArgs) -> Result<()> {
                 .unwrap_or(command)
         }
     };
-    let uv_path = locate_uv(global.uv.as_ref()).await;
-    let uv_version = {
-        if let Some(uv_path) = uv_path.as_ref() {
-            let mut cmd = std::process::Command::new(uv_path);
-            cmd.arg("--version");
-            cmd.output()
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        } else {
-            Ok("[not found]".to_string())
-        }
-    };
     let viewer = get_viewer_info(&global).await;
     tracing::info!("Command {}", command);
     tracing::info!("Version {}", manifest_version());
@@ -68,16 +54,6 @@ pub async fn info(_: Info, global: GlobalArgs) -> Result<()> {
     tracing::info!(
         "Python Prefix {}",
         python_prefix.unwrap_or_else(|err| format!("[error: {err}]"))
-    );
-    tracing::info!(
-        "UV Path {}",
-        uv_path
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "[not found]".to_string())
-    );
-    tracing::info!(
-        "UV Version {}",
-        uv_version.unwrap_or_else(|err| format!("[error: {err}]"))
     );
     tracing::info!(
         "Config {}",
@@ -92,13 +68,6 @@ pub async fn info(_: Info, global: GlobalArgs) -> Result<()> {
         "Viewer {}",
         viewer
             .map(|v| format!("{} {}", v.username, v.id))
-            .unwrap_or_else(|err| format!("[error: {err}]"))
-    );
-    tracing::info!(
-        "Project {} ({})",
-        global.project.display(),
-        dunce::canonicalize(&global.project)
-            .map(|p| p.display().to_string())
             .unwrap_or_else(|err| format!("[error: {err}]"))
     );
     Ok(())

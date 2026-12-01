@@ -15,24 +15,22 @@ use tempfile::{NamedTempFile, TempDir};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt as _, Layer};
 
 fn create_archiver(input: &Path, output: &Path) -> Archiver {
-    let mut archiver = Archiver::new(input.to_path_buf(), output.to_path_buf());
-    if cfg!(feature = "indicatif") {
-        archiver = archiver.with_progress_bar(indicatif::ProgressBar::with_draw_target(
-            Some(80),
-            indicatif::ProgressDrawTarget::stdout_with_hz(1),
-        ));
-    }
+    let archiver = Archiver::new(input.to_path_buf(), output.to_path_buf());
+    #[cfg(feature = "indicatif")]
+    let archiver = archiver.with_progress_bar(indicatif::ProgressBar::with_draw_target(
+        Some(80),
+        indicatif::ProgressDrawTarget::stdout_with_hz(1),
+    ));
     archiver
 }
 
 fn create_unarchiver(input: &Path, output: &Path) -> Unarchiver {
-    let mut unarchiver = Unarchiver::new(input.to_path_buf(), output.to_path_buf());
-    if cfg!(feature = "indicatif") {
-        unarchiver = unarchiver.with_progress_bar(indicatif::ProgressBar::with_draw_target(
-            Some(80),
-            indicatif::ProgressDrawTarget::stdout_with_hz(1),
-        ));
-    }
+    let unarchiver = Unarchiver::new(input.to_path_buf(), output.to_path_buf());
+    #[cfg(feature = "indicatif")]
+    let unarchiver = unarchiver.with_progress_bar(indicatif::ProgressBar::with_draw_target(
+        Some(80),
+        indicatif::ProgressDrawTarget::stdout_with_hz(1),
+    ));
     unarchiver
 }
 

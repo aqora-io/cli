@@ -52,9 +52,8 @@ run "uv sync" uv sync
 # features are empty), so pyo3 links a real libpython — point it at uv's.
 export PYO3_PYTHON="$CLI_DIR/.venv/bin/python"
 
-# NixOS only: uv's manylinux CPython loads wheels (nbconvert) that need
-# libstdc++.so.6, which isn't on the default search path here. Without this,
-# ipynb::tests::test_notebook_to_script fails on ImportError. No-op elsewhere.
+# NixOS only: uv's manylinux CPython loads wheels that need libstdc++.so.6,
+# which isn't on the default search path here. No-op elsewhere.
 if [[ -e /etc/NIXOS ]] && gcclib=$(nix eval --raw nixpkgs#stdenv.cc.cc.lib 2>/dev/null); then
   export LD_LIBRARY_PATH="$gcclib/lib:${LD_LIBRARY_PATH:-}"
 fi

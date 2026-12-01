@@ -1,6 +1,6 @@
 use crate::{
     commands::GlobalArgs,
-    credentials::{insert_credentials, load_credentials, Credentials},
+    credentials::{insert_credentials, Credentials},
     dirs::credentials_path,
     error::{self, Result},
     graphql_client::GraphQLClient,
@@ -13,14 +13,14 @@ use base64::prelude::*;
 use clap::Args;
 use futures::prelude::*;
 use graphql_client::GraphQLQuery;
-use indicatif::{MultiProgress, ProgressBar};
+use indicatif::ProgressBar;
 use serde::Serialize;
 use std::io::{BufRead, Write};
 use url::Url;
 
 const CLIENT_ID_PREFIX: &str = "localhost-";
 
-#[derive(Args, Default, Debug, Serialize)]
+#[derive(Args, Debug, Serialize)]
 #[command(author, version, about)]
 pub struct Login {
     #[arg(long, short, help = "Force login without a browser")]
@@ -285,31 +285,4 @@ async fn do_login(args: Login, global: GlobalArgs, progress: ProgressBar) -> Res
 pub async fn login(args: Login, global: GlobalArgs) -> Result<()> {
     let pb = global.spinner();
     do_login(args, global, pb).await
-}
-
-pub async fn check_login(global: GlobalArgs, multi_progress: &MultiProgress) -> Result<bool> {
-    if load_credentials(
-        &credentials_path(global.config_home().await?),
-        &global.aqora_url()?,
-    )
-    .await?
-    .is_some()
-    {
-        return Ok(true);
-    }
-    let confirmation = multi_progress.suspend(|| {
-        global
-            .confirm()
-            .with_prompt(
-                "Your aqora account is not currently connected. Would you like to connect it now?",
-            )
-            .default(true)
-            .no_prompt_value(false)
-            .interact()
-    })?;
-    if confirmation {
-        let pb = multi_progress.add(global.spinner());
-        do_login(Login::default(), global, pb).await?;
-    }
-    Ok(confirmation)
 }

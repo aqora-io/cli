@@ -4,15 +4,6 @@ import datetime
 from pathlib import Path
 from typing_extensions import Any, Never, Sequence
 
-class PipelineConfig:
-    data: Path
-
-class LayerEvaluation:
-    transform: Any
-    context: Any
-    metric: Any | None
-    branch: Any | None
-
 def main() -> Never: ...
 
 QIO_PROGRAM_QIR_V1: int

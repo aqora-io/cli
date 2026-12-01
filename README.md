@@ -40,7 +40,7 @@ Once the CLI has installed you can login to your account with the following comm
 aqora login
 ```
 
-Browse the competitions on [aqora.io](https://aqora.io) and climb the leaderboards!
+Explore datasets, workspaces and quantum hardware on [aqora.io](https://aqora.io)!
 
 # Storage
 

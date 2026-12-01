@@ -1,5 +1,15 @@
-use aqora_runner::python::ColorChoice;
+use clap::ValueEnum;
 use dialoguer::theme::{ColorfulTheme, SimpleTheme};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum ColorChoice {
+    #[default]
+    Auto,
+    Always,
+    Never,
+}
 
 pub fn supports_color() -> bool {
     supports_color::on_cached(supports_color::Stream::Stdout)

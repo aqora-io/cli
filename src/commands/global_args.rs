@@ -1,25 +1,18 @@
 use crate::{
-    colors::ColorChoiceExt,
+    colors::{ColorChoice, ColorChoiceExt},
     dialog::{Confirm, FuzzySelect},
-    dirs::{config_home, init_venv, opt_init_venv},
+    dirs::config_home,
     error::{self, Result},
     graphql_client::{authenticate_client, graphql_url, unauthenticated_client, GraphQLClient},
     progress_bar::default_spinner,
 };
 use aqora_client::ClientOptions;
-use aqora_runner::python::{ColorChoice, LinkMode, PipOptions, PyEnv};
 use clap::Args;
 use comfy_table::Table;
 use indicatif::ProgressBar;
 use serde::Serialize;
 use std::path::PathBuf;
 use url::Url;
-
-lazy_static::lazy_static! {
-    static ref DEFAULT_PARALLELISM: usize = std::thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(1);
-}
 
 const HELP_HEADING: &str = "Global options";
 
@@ -54,46 +47,12 @@ pub struct GlobalArgs {
     pub config_home: Option<PathBuf>,
     #[arg(
         help_heading = HELP_HEADING,
-        short,
-        long,
-        default_value = ".",
-        global = true
-    )]
-    pub project: PathBuf,
-    #[arg(help_heading = HELP_HEADING, long, global = true)]
-    pub uv: Option<PathBuf>,
-    #[arg(help_heading = HELP_HEADING, long, global = true)]
-    pub python: Option<String>,
-    #[arg(
-        help_heading = HELP_HEADING,
-        long,
-        global = true,
-        default_value = "false"
-    )]
-    pub ignore_venv_aqora: bool,
-    #[arg(
-        help_heading = HELP_HEADING,
-        long,
-        default_value_t = *DEFAULT_PARALLELISM,
-        global = true
-    )]
-    pub max_concurrency: usize,
-    #[arg(
-        help_heading = HELP_HEADING,
         value_enum,
         long,
         default_value_t = ColorChoice::Auto,
         global = true
     )]
     pub color: ColorChoice,
-    #[arg(
-        help_heading = HELP_HEADING,
-        value_enum,
-        long,
-        default_value_t = LinkMode::Copy,
-        global = true
-    )]
-    pub dep_link_mode: LinkMode,
     #[arg(
         help_heading = HELP_HEADING,
         short = 'y',
@@ -171,40 +130,6 @@ impl GlobalArgs {
                 Ok(unauthenticated_client)
             }
         }
-    }
-
-    pub fn pip_options(&self) -> PipOptions {
-        PipOptions {
-            color: self.color.forced(),
-            link_mode: self.dep_link_mode,
-            ..Default::default()
-        }
-    }
-
-    pub async fn init_venv(&self, pb: &ProgressBar) -> Result<PyEnv> {
-        init_venv(
-            &self.project,
-            self.uv.as_ref(),
-            self.python.as_ref(),
-            self.color.forced(),
-            self.dep_link_mode,
-            self.no_prompt,
-            pb,
-        )
-        .await
-    }
-
-    pub async fn opt_init_venv(&self, pb: &ProgressBar) -> Result<Option<PyEnv>> {
-        opt_init_venv(
-            &self.project,
-            self.uv.as_ref(),
-            self.python.as_ref(),
-            self.color.forced(),
-            self.dep_link_mode,
-            self.no_prompt,
-            pb,
-        )
-        .await
     }
 
     pub fn confirm(&self) -> Confirm {

@@ -30,27 +30,6 @@ impl From<reqwest::Error> for Error {
     }
 }
 
-impl From<toml::de::Error> for Error {
-    fn from(e: toml::de::Error) -> Self {
-        user(&format!("Error parsing toml: {e}"), "")
-    }
-}
-
-impl From<toml::ser::Error> for Error {
-    fn from(e: toml::ser::Error) -> Self {
-        system(&format!("Error serializing toml: {e}"), "")
-    }
-}
-
-impl From<toml_edit::TomlError> for Error {
-    fn from(e: toml_edit::TomlError) -> Self {
-        user(
-            &format!("Error parsing toml: {e}"),
-            "Please make sure the file is valid toml",
-        )
-    }
-}
-
 impl From<reqwest::header::InvalidHeaderValue> for Error {
     fn from(e: reqwest::header::InvalidHeaderValue) -> Self {
         system(&format!("Invalid header value: {e}"), "")

@@ -12,23 +12,13 @@ dynamic = ["version"]
 # keywords = []
 # classifiers = []
 
-dependencies = ["typing-extensions>=4.13.2", "uv >=0.3.2, <1.0.0"]
+dependencies = ["typing-extensions>=4.13.2"]
 
 [project.entry-points."fsspec.specs"]
 aqora = "aqora.fsspec.AqoraFileSystem"
 aqora-iceberg = "aqora.iceberg_fs.AqoraIcebergFileSystem"
 
 [project.optional-dependencies]
-venv = [
-  "build >=1.2.0, <2.0.0",
-  "setuptools >=61.0",
-  "ujson >= 5.9.0, <6.0.0",
-  "jupyterlab >= 4.2.1, < 5.0.0",
-  "ipykernel >=6.29.4, <7.0.0",
-  "nbconvert >= 7.16.4, <8.0.0",
-  "nbformat >= 5.10.4, <6.0.0",
-]
-
 fsspec = ["fsspec>=2025.3.0"]
 pyarrow = ["fsspec>=2025.3.0", "pyarrow>=17.0.0"]
 qiskit = ["qio>=0.2.2", "qiskit>=2.3.1"]

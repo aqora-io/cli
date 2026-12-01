@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["archiver", "config", "runner", "template", "data-utils", "client"]
+members = ["archiver", "template", "data-utils", "client"]
 
 [workspace.package]
 version = "0.39.0"
@@ -27,18 +27,10 @@ extension-module = ["pyo3/extension-module", "pyo3/abi3-py310", "pyo3/abi3"]
 
 [dependencies]
 aqora-client = { path = "client" }
-aqora-archiver = { path = "archiver", features = [
-  "indicatif",
-  "tokio",
-  "tracing",
-] }
-aqora-config = { path = "config" }
-aqora-runner = { path = "runner", features = ["clap"] }
 aqora-template = { path = "template" }
 aqora-data-utils = { path = "data-utils" }
 
 axum = "0.7"
-base32 = "0.5"
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.4", features = ["derive", "cargo", "color", "env"] }
@@ -51,10 +43,8 @@ futures = "0.3"
 graphql_client = "0.14"
 hostname = "0.4"
 human-errors = "0.1"
-ignore = "0.4"
 indicatif = "0.17"
 lazy_static = "1.4"
-mime = "0.3"
 open = "5.0"
 owo-colors = { version = "4.0", features = ["supports-colors"] }
 passterm = "2.0"
@@ -69,7 +59,6 @@ reqwest = { version = "0.12", default-features = false, features = [
   "stream",
   "rustls-tls",
 ] }
-rmp-serde = "1.1.2"
 sentry = { version = "0.38", default-features = false, features = [
   "backtrace",
   "contexts",
@@ -96,17 +85,13 @@ tokio = { version = "1", features = [
   "process",
   "io-util",
 ] }
-tokio-stream = { version = "0.1", features = ["io-util"] }
 tokio-util = { version = "0.7", features = ["io", "rt"] }
-toml = "0.8"
-toml_edit = "0.22"
 tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
 url = { version = "2.5", features = ["serde"] }
 uuid = "1.7"
 which = "6.0"
-git2 = { version = "0.19.0", default-features = false }
 ring = "0.17.14"
 qrcode = { version = "0.14.1", default-features = false }
 regex = "1.11.1"
@@ -115,18 +100,12 @@ ron = { version = "0.10", features = ["indexmap"] }
 parquet = { version = "58" }
 async-trait = "0.1"
 bytes = "1.10"
-content_disposition = "0.4.0"
 tower = "0.5.2"
 tower-http = { version = "0.6.6", features = ["set-header", "trace"] }
 semver = { version = "1.0.26", features = ["serde"] }
 slug = "0.1.6"
 
-[build-dependencies]
-toml_edit = "0.22"
-sentry-types = "0.32"
-
 [dev-dependencies]
-pretty_assertions = "1.4.0"
 tokio = { version = "1", features = ["test-util"] }
 
 [patch.crates-io]
