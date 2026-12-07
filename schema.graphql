@@ -1924,14 +1924,16 @@ type Evaluation implements Node {
 
 enum EvaluationKind {
 	"""
-	A full run of the evaluator: its `verify` accepts or rejects the
-	submission, then its `profile` measures an accepted submission's
-	metrics, recorded as a `PROFILER` evaluation.
+	The evaluator's `verify` accepting or rejecting the submission. When
+	the submission is evaluated in full, its `profile` then measures the
+	metrics of an accepted submission in the same run, recorded as a
+	`PROFILER` evaluation.
 	"""
 	VERIFIER
 	"""
-	The metrics of an accepted submission: measured by a full run, or by
-	profiling it again after the evaluator changed.
+	The metrics of an accepted submission, as the evaluator's `profile`
+	measured them: in a full evaluation, or on its own (e.g. after the
+	evaluator changed).
 	"""
 	PROFILER
 }

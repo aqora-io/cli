@@ -97,6 +97,7 @@ def environ(platform: FakePlatform, **overrides: str) -> Dict[str, str]:
         "AQORA_EVALUATION_ID": "RXZhbHVhdGlvbjox",
         "AQORA_EVALUATION_TOKEN": "secret-token",
         "AQORA_EVALUATION_KIND": "verifier",
+        "AQORA_EVALUATION_STEPS": "verify,profile",
         "AQORA_SUBMISSION_ID": "U3VibWlzc2lvbjox",
         "AQORA_COMPETITION_ID": "Q29tcGV0aXRpb246MQ==",
         "AQORA_SUBMISSION_ARTIFACTS": json.dumps(
@@ -255,7 +256,7 @@ def test_artifact_needs_one_source():
 
 def test_read_context(platform):
     context = harness.read_context(environ(platform))
-    assert context.kind == "verifier"
+    assert context.steps == {"verify", "profile"}
     assert context.graphql_url == f"{platform.url}/graphql"
     assert list(context.artifacts) == ["circuit"]
     assert context.artifacts["circuit"].content_type == "text/plain"
@@ -277,7 +278,7 @@ def test_read_context_accepts_bare_urls(platform):
         "AQORA_URL",
         "AQORA_EVALUATION_ID",
         "AQORA_EVALUATION_TOKEN",
-        "AQORA_EVALUATION_KIND",
+        "AQORA_EVALUATION_STEPS",
         "AQORA_SUBMISSION_ARTIFACTS",
         "AQORA_COMPETITION_METRICS",
     ],
@@ -290,8 +291,11 @@ def test_read_context_requires(platform, name):
 
 
 def test_read_context_rejects_bad_values(platform):
-    with pytest.raises(SystemExit, match="unknown evaluation kind"):
-        harness.read_context(environ(platform, AQORA_EVALUATION_KIND="scorer"))
+    with pytest.raises(SystemExit, match="unknown evaluation step `score`"):
+        harness.read_context(environ(platform, AQORA_EVALUATION_STEPS="verify,score"))
+    assert harness.read_context(environ(platform, AQORA_EVALUATION_STEPS=" Profile ")).steps == {
+        "profile"
+    }
     with pytest.raises(SystemExit, match="not JSON"):
         harness.read_context(environ(platform, AQORA_COMPETITION_METRICS="["))
     with pytest.raises(SystemExit, match="bad metric"):
@@ -305,8 +309,11 @@ def test_read_context_rejects_bad_values(platform):
 METRICS = [Metric("fidelity", "float"), Metric("depth", "integer")]
 
 
-def check(module, kind="verifier", artifacts=("circuit",), metrics=METRICS):
-    return harness.check_contract(module, kind=kind, artifacts=list(artifacts), metrics=metrics)
+BOTH = ("verify", "profile")
+
+
+def check(module, steps=BOTH, artifacts=("circuit",), metrics=METRICS):
+    return harness.check_contract(module, steps=steps, artifacts=list(artifacts), metrics=metrics)
 
 
 def drift(tmp_path, source, **kwargs) -> str:
@@ -425,9 +432,16 @@ def test_contract_profiler_needs_profile(tmp_path):
         @dataclass
         class Input:
             circuit: Artifact
+
+        @dataclass
+        class Metrics:
+            fidelity: float
+            depth: int
     """
-    message = drift(tmp_path, source, kind="profiler", metrics=[])
-    assert message == "the notebook defines no `profile` function to measure the metrics"
+    message = drift(tmp_path, source, steps=("profile",))
+    assert message.startswith("the notebook defines no `profile` function, but the competition")
+    # Verifying alone doesn't need it.
+    assert check(module_of(tmp_path, source), steps=("verify",)).profile is None
 
 
 def test_contract_verify_is_optional(tmp_path):
@@ -438,11 +452,11 @@ def test_contract_verify_is_optional(tmp_path):
 # --- Evaluation outcomes -----------------------------------------------------
 
 
-def run_functions(tmp_path, platform, source, *, kind="verifier", body=b"OPENQASM 3;\nh q;\n", metrics=METRICS):
+def run_functions(tmp_path, platform, source, *, steps=BOTH, body=b"OPENQASM 3;\nh q;\n", metrics=METRICS):
     platform.files["/files/circuit.qasm"] = body
     artifacts = {"circuit": Artifact.from_url("circuit", f"{platform.url}/files/circuit.qasm")}
-    evaluator = check(module_of(tmp_path, source), kind=kind, metrics=metrics)
-    return harness.evaluate(evaluator, kind=kind, artifacts=artifacts, metrics=metrics)
+    evaluator = check(module_of(tmp_path, source), steps=steps, metrics=metrics)
+    return harness.evaluate(evaluator, steps=steps, artifacts=artifacts, metrics=metrics)
 
 
 def test_outcome_passed(tmp_path, platform):
@@ -466,9 +480,15 @@ def test_outcome_rejected_from_profile(tmp_path, platform):
 
 
 def test_outcome_profiler_skips_verify(tmp_path, platform):
-    outcome = run_functions(tmp_path, platform, PLAIN_EVALUATOR, kind="profiler", body=b"garbage")
+    outcome = run_functions(tmp_path, platform, PLAIN_EVALUATOR, steps=("profile",), body=b"garbage")
     assert outcome.accepted and outcome.metrics == {"fidelity": 0.5, "depth": 7}
     assert outcome.message is None
+
+
+def test_outcome_verify_only_skips_profile(tmp_path, platform):
+    source = PLAIN_EVALUATOR.replace("return Metrics(", "raise AssertionError('not called')\n        return Metrics(")
+    outcome = run_functions(tmp_path, platform, source, steps=("verify",))
+    assert outcome == harness.Outcome(accepted=True, message="Looks good")
 
 
 def test_outcome_without_metrics_does_not_profile(tmp_path, platform):
@@ -508,7 +528,7 @@ def test_outcome_functions_without_input(tmp_path, platform):
             return "fine"
     """
     evaluator = check(module_of(tmp_path, source), artifacts=(), metrics=[])
-    outcome = harness.evaluate(evaluator, kind="verifier", artifacts={}, metrics=[])
+    outcome = harness.evaluate(evaluator, steps=BOTH, artifacts={}, metrics=[])
     assert outcome == harness.Outcome(accepted=True, message="fine")
 
 

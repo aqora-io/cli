@@ -14,6 +14,10 @@ Its contract with the competition:
   for the contestant), rejects it by raising `Rejected(reason)`.
 - `profile(input) -> Metrics`: measures the submission.
 
+`AQORA_EVALUATION_STEPS` says which of them the run calls: `verify`,
+`profile`, or `verify,profile` (profiling only a submission `verify`
+accepted). Profiling only happens for a competition with metrics.
+
 Exiting with a message (`SystemExit("...")`) fails the evaluation with that
 message; exiting cleanly means the result was reported.
 
@@ -39,7 +43,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Collection, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
 
 from ._artifact import Artifact, Rejected
 
@@ -91,6 +95,10 @@ RETRY_DELAYS: Sequence[float] = (1.0, 2.0, 4.0, 8.0, 16.0)
 REPORT_TIMEOUT = 60.0
 
 
+#: The steps a run may take.
+STEPS = frozenset({"verify", "profile"})
+
+
 @dataclasses.dataclass(frozen=True)
 class Metric:
     name: str
@@ -102,7 +110,7 @@ class EvaluationContext:
     aqora_url: str
     evaluation_id: str
     token: str
-    kind: str
+    steps: FrozenSet[str]
     submission_id: str
     competition_id: str
     artifacts: Dict[str, Artifact]
@@ -197,14 +205,20 @@ def read_context(environ: Optional[Mapping[str, str]] = None) -> EvaluationConte
     """The evaluation the platform asks for, from the environment."""
     if environ is None:
         environ = os.environ
-    kind = _env(environ, "AQORA_EVALUATION_KIND").lower()
-    if kind not in ("verifier", "profiler"):
-        _fail(f"The evaluation environment is invalid: unknown evaluation kind `{kind}`")
+    steps = frozenset(
+        step.strip().lower() for step in _env(environ, "AQORA_EVALUATION_STEPS").split(",")
+    )
+    unknown = sorted(steps - STEPS)
+    if unknown or not steps:
+        _fail(
+            "The evaluation environment is invalid: unknown evaluation step "
+            f"`{', '.join(unknown) or '(none)'}`"
+        )
     return EvaluationContext(
         aqora_url=_env(environ, "AQORA_URL"),
         evaluation_id=_env(environ, "AQORA_EVALUATION_ID"),
         token=_env(environ, "AQORA_EVALUATION_TOKEN"),
-        kind=kind,
+        steps=steps,
         submission_id=_env(environ, "AQORA_SUBMISSION_ID"),
         competition_id=_env(environ, "AQORA_COMPETITION_ID"),
         artifacts=_parse_artifacts(_env_json(environ, "AQORA_SUBMISSION_ARTIFACTS")),
@@ -344,7 +358,7 @@ class Evaluator:
 def check_contract(
     module: ModuleType,
     *,
-    kind: str,
+    steps: Collection[str],
     artifacts: Sequence[str],
     metrics: Sequence[Metric],
 ) -> Evaluator:
@@ -381,9 +395,7 @@ def check_contract(
 
     verify = _function(module, "verify")
     profile = _function(module, "profile")
-    if profile is None:
-        if kind == "profiler":
-            _out_of_date("the notebook defines no `profile` function to measure the metrics")
+    if profile is None and "profile" in steps:
         if metrics:
             _out_of_date(
                 f"the notebook defines no `profile` function, but the competition "
@@ -456,7 +468,7 @@ def _truncate(message: Optional[str]) -> Optional[str]:
 def evaluate(
     evaluator: Evaluator,
     *,
-    kind: str,
+    steps: Collection[str],
     artifacts: Mapping[str, Artifact],
     metrics: Sequence[Metric],
 ) -> Outcome:
@@ -468,7 +480,7 @@ def evaluate(
 
     message: Optional[str] = None
     try:
-        if kind == "verifier" and evaluator.verify is not None:
+        if "verify" in steps and evaluator.verify is not None:
             verdict = _call("verify", evaluator.verify, value, evaluator.path)
             if verdict is not None and not isinstance(verdict, str):
                 _fail(
@@ -477,19 +489,18 @@ def evaluate(
                 )
             message = verdict or None
         reported: Optional[Dict[str, Any]] = None
-        if evaluator.profile is not None and (kind == "profiler" or metrics):
+        if "profile" in steps and metrics and evaluator.profile is not None:
             measured = _call("profile", evaluator.profile, value, evaluator.path)
-            if metrics:
-                assert evaluator.metrics_cls is not None
-                if not isinstance(measured, evaluator.metrics_cls):
-                    _fail(
-                        "profile must return a `Metrics` instance, not "
-                        f"{type(measured).__name__}"
-                    )
-                reported = {
-                    metric.name: _metric_value(metric, getattr(measured, metric.name))
-                    for metric in metrics
-                }
+            assert evaluator.metrics_cls is not None
+            if not isinstance(measured, evaluator.metrics_cls):
+                _fail(
+                    "profile must return a `Metrics` instance, not "
+                    f"{type(measured).__name__}"
+                )
+            reported = {
+                metric.name: _metric_value(metric, getattr(measured, metric.name))
+                for metric in metrics
+            }
     except Rejected as rejection:
         reason = str(rejection) or "The submission was rejected"
         return Outcome(accepted=False, message=_truncate(reason))
@@ -618,13 +629,13 @@ def run(notebook: os.PathLike | str, environ: Optional[Mapping[str, str]] = None
     module = load_notebook(notebook)
     evaluator = check_contract(
         module,
-        kind=context.kind,
+        steps=context.steps,
         artifacts=list(context.artifacts),
         metrics=context.metrics,
     )
     outcome = evaluate(
         evaluator,
-        kind=context.kind,
+        steps=context.steps,
         artifacts=context.artifacts,
         metrics=context.metrics,
     )
