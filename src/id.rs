@@ -12,6 +12,7 @@ pub enum NodeType {
     WorkspaceVersion,
     Dataset,
     WorkspaceRunner,
+    Submission,
 }
 
 impl FromStr for NodeType {
@@ -27,6 +28,7 @@ impl FromStr for NodeType {
             "WorkspaceVersion" => Ok(NodeType::WorkspaceVersion),
             "Dataset" => Ok(NodeType::Dataset),
             "WorkspaceRunner" => Ok(NodeType::WorkspaceRunner),
+            "Submission" => Ok(NodeType::Submission),
             _ => Err(format!("Unknown node kind: {}", s)),
         }
     }
@@ -43,6 +45,7 @@ impl fmt::Display for NodeType {
             NodeType::WorkspaceVersion => write!(f, "WorkspaceVersion"),
             NodeType::Dataset => write!(f, "Dataset"),
             NodeType::WorkspaceRunner => write!(f, "WorkspaceRunner"),
+            NodeType::Submission => write!(f, "Submission"),
         }
     }
 }

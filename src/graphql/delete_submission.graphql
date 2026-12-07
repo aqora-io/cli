@@ -1,0 +1,3 @@
+mutation DeleteSubmission($submissionId: ID!) {
+  deleteSubmission(submissionId: $submissionId)
+}

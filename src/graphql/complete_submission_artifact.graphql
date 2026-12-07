@@ -1,0 +1,5 @@
+mutation CompleteSubmissionArtifact($submissionArtifactId: ID!, $eTags: [String!]!) {
+  completeSubmissionArtifact(submissionArtifactId: $submissionArtifactId, eTags: $eTags) {
+    id
+  }
+}

@@ -1,0 +1,7 @@
+mutation CreateSubmission($competitionId: ID!) {
+  createSubmission(competitionId: $competitionId) {
+    node {
+      id
+    }
+  }
+}

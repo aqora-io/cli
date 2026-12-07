@@ -1,0 +1,30 @@
+mutation SubmitSubmission($submissionId: ID!) {
+  submitSubmission(submissionId: $submissionId) {
+    ...SubmissionFields
+  }
+}
+
+fragment SubmissionFields on Submission {
+  id
+  status
+  createdAt
+  submittedAt
+  artifacts {
+    name
+    contentType
+    size
+    uploaded
+  }
+  evaluations {
+    id
+    kind
+    status
+    message
+    metrics
+    latest
+    attempt
+    createdAt
+    startedAt
+    finishedAt
+  }
+}

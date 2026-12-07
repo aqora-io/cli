@@ -1,0 +1,5 @@
+mutation CreateSubmissionArtifact($submissionId: ID!, $name: String!) {
+  createSubmissionArtifact(submissionId: $submissionId, name: $name) {
+    id
+  }
+}

@@ -1,4 +1,5 @@
 mod auth;
+mod competition;
 mod dataset;
 mod global_args;
 mod info;
@@ -15,6 +16,7 @@ use serde::Serialize;
 pub use global_args::GlobalArgs;
 
 use auth::{auth, Auth};
+use competition::{competition, Competition};
 use dataset::{dataset, Dataset};
 use info::{info, Info};
 use job::{job, Job};
@@ -47,6 +49,11 @@ pub enum Commands {
     Dataset {
         #[command(subcommand)]
         args: Dataset,
+    },
+    /// Submit to competitions and follow your submissions' evaluations
+    Competition {
+        #[command(subcommand)]
+        args: Competition,
     },
     /// Inspect and download provider models
     Model {
@@ -84,6 +91,7 @@ impl Cli {
             match self.commands {
                 Commands::New { args } => new(args, global).await,
                 Commands::Dataset { args } => dataset(args, global).await,
+                Commands::Competition { args } => competition(args, global).await,
                 Commands::Model { args } => model(args, global).await,
                 Commands::Job { args } => job(args, global).await,
                 Commands::Pair(args) => pair(args, global).await,

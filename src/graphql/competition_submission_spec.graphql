@@ -1,0 +1,30 @@
+query CompetitionSubmissionSpec($slug: String!) {
+  competitionBySlug(slug: $slug) {
+    id
+    slug
+    title
+    submissionDeadline
+    maxSubmissionsPerDay
+    artifacts {
+      name
+      contentType
+      description
+    }
+    metrics {
+      name
+      kind
+      direction
+      description
+    }
+    viewerCompetitor {
+      __typename
+      id
+      username
+    }
+    viewerSubmissionQuota {
+      limit
+      remaining
+      resetsAt
+    }
+  }
+}

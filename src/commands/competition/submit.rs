@@ -1,0 +1,449 @@
+use std::{collections::BTreeMap, path::PathBuf, time::Duration};
+
+use aqora_client::{
+    error::BoxError,
+    multipart::{BufferOptions, Multipart},
+    Client,
+};
+use async_trait::async_trait;
+use clap::Args;
+use graphql_client::GraphQLQuery;
+use indicatif::ProgressBar;
+use serde::Serialize;
+use serde_json::{json, Map, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use url::Url;
+
+use super::common::{
+    competition_spec, deadline_passed, print_json, print_submission, wait_until_settled,
+    CommandResult, Failure, SubmissionView,
+};
+use crate::{
+    commands::GlobalArgs,
+    error,
+    graphql_client::{custom_scalars::*, GraphQLClient},
+    progress_bar::pretty_bytes,
+};
+
+#[allow(clippy::upper_case_acronyms)]
+type JSON = serde_json::Value;
+
+#[derive(GraphQLQuery)]
+#[graphql(
+    query_path = "src/graphql/create_submission.graphql",
+    schema_path = "schema.graphql",
+    response_derives = "Debug"
+)]
+struct CreateSubmission;
+
+#[derive(GraphQLQuery)]
+#[graphql(
+    query_path = "src/graphql/create_submission_artifact.graphql",
+    schema_path = "schema.graphql",
+    response_derives = "Debug"
+)]
+struct CreateSubmissionArtifact;
+
+#[derive(GraphQLQuery)]
+#[graphql(
+    query_path = "src/graphql/upload_submission_artifact_part.graphql",
+    schema_path = "schema.graphql",
+    response_derives = "Debug"
+)]
+struct UploadSubmissionArtifactPart;
+
+#[derive(GraphQLQuery)]
+#[graphql(
+    query_path = "src/graphql/complete_submission_artifact.graphql",
+    schema_path = "schema.graphql",
+    response_derives = "Debug"
+)]
+struct CompleteSubmissionArtifact;
+
+#[derive(GraphQLQuery)]
+#[graphql(
+    query_path = "src/graphql/submit_submission.graphql",
+    schema_path = "schema.graphql",
+    response_derives = "Debug, Serialize"
+)]
+struct SubmitSubmission;
+
+#[derive(GraphQLQuery)]
+#[graphql(
+    query_path = "src/graphql/delete_submission.graphql",
+    schema_path = "schema.graphql",
+    response_derives = "Debug"
+)]
+struct DeleteSubmission;
+
+#[derive(Args, Debug, Serialize)]
+pub struct Submit {
+    /// The competition's slug
+    slug: String,
+    /// An artifact to submit, as NAME=PATH (repeat for each of the
+    /// competition's artifacts; see `aqora competition info`)
+    #[arg(short, long = "artifact", value_name = "NAME=PATH", value_parser = parse_artifact)]
+    artifacts: Vec<(String, PathBuf)>,
+    /// Wait until the submission is evaluated and print the result
+    #[arg(long)]
+    wait: bool,
+    /// Stop waiting after this many seconds
+    #[arg(long, requires = "wait", value_name = "SECONDS")]
+    timeout: Option<u64>,
+    /// Print machine-readable JSON
+    #[arg(long)]
+    json: bool,
+}
+
+impl Submit {
+    pub fn json(&self) -> bool {
+        self.json
+    }
+}
+
+fn parse_artifact(value: &str) -> Result<(String, PathBuf), String> {
+    match value.split_once('=') {
+        Some((name, path)) if !name.is_empty() && !path.is_empty() => {
+            Ok((name.to_string(), PathBuf::from(path)))
+        }
+        _ => Err(format!("expected NAME=PATH, got `{value}`")),
+    }
+}
+
+fn names(names: &[&str]) -> String {
+    names
+        .iter()
+        .map(|name| format!("`{name}`"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+struct SubmissionArtifactMultipart {
+    id: String,
+}
+
+#[async_trait]
+impl Multipart for SubmissionArtifactMultipart {
+    type File = String;
+    type Output = String;
+    async fn create(&self, _client: &Client) -> Result<Self::File, BoxError> {
+        Ok(self.id.clone())
+    }
+    async fn create_part(
+        &self,
+        client: &Client,
+        file: &Self::File,
+        index: usize,
+        size: usize,
+    ) -> Result<Url, BoxError> {
+        Ok(client
+            .send::<UploadSubmissionArtifactPart>(upload_submission_artifact_part::Variables {
+                submission_artifact_id: file.clone(),
+                part: index as i64,
+                part_size: size as i64,
+            })
+            .await?
+            .upload_submission_artifact_part)
+    }
+    async fn complete(
+        &self,
+        client: &Client,
+        file: &Self::File,
+        etags: Vec<String>,
+    ) -> Result<Self::Output, BoxError> {
+        Ok(client
+            .send::<CompleteSubmissionArtifact>(complete_submission_artifact::Variables {
+                submission_artifact_id: file.clone(),
+                e_tags: etags,
+            })
+            .await?
+            .complete_submission_artifact
+            .id)
+    }
+}
+
+const UPLOAD_CONCURRENCY: usize = 4;
+
+async fn upload_artifact(
+    client: &GraphQLClient,
+    submission_id: &str,
+    name: &str,
+    path: &PathBuf,
+    size: u64,
+    pb: &ProgressBar,
+) -> CommandResult {
+    let artifact_id = client
+        .send::<CreateSubmissionArtifact>(create_submission_artifact::Variables {
+            submission_id: submission_id.to_string(),
+            name: name.to_string(),
+        })
+        .await?
+        .create_submission_artifact
+        .id;
+    let buffer_options = BufferOptions::default()
+        .for_total_size(size as usize)
+        .for_concurrency(UPLOAD_CONCURRENCY);
+    let mut upload = client
+        .multipart(SubmissionArtifactMultipart { id: artifact_id })
+        .with_buffer_options(buffer_options)
+        .map_err(|err| error::system(&format!("Invalid upload options: {err}"), ""))?;
+    let mut file = tokio::fs::File::open(path).await?;
+    let mut buffer = vec![0; 1024 * 1024];
+    let upload_error = |err: std::io::Error| -> Failure {
+        error::system(
+            &format!("Failed to upload artifact `{name}`: {err}"),
+            "Check your internet connection and try again.",
+        )
+        .into()
+    };
+    loop {
+        let read = file.read(&mut buffer).await?;
+        if read == 0 {
+            break;
+        }
+        upload
+            .write_all(&buffer[..read])
+            .await
+            .map_err(upload_error)?;
+        pb.inc(read as u64);
+    }
+    upload.shutdown().await.map_err(upload_error)?;
+    Ok(())
+}
+
+pub async fn submit(args: Submit, global: GlobalArgs) -> CommandResult {
+    // Check the files before asking anything of the platform.
+    let mut files = BTreeMap::new();
+    for (name, path) in &args.artifacts {
+        if files.contains_key(name) {
+            return Err(Failure::user(
+                "DUPLICATE_ARTIFACT",
+                &format!("Artifact `{name}` is given more than once"),
+                "Pass each artifact once.",
+                Map::new(),
+            ));
+        }
+        let metadata = tokio::fs::metadata(path).await.map_err(|err| {
+            Failure::from(error::user(
+                &format!("Can't read artifact `{name}` at {}: {err}", path.display()),
+                "Check the path.",
+            ))
+        })?;
+        if !metadata.is_file() {
+            return Err(error::user(
+                &format!("Artifact `{name}`: {} is not a file", path.display()),
+                "Pass a file path.",
+            )
+            .into());
+        }
+        if metadata.len() == 0 {
+            return Err(Failure::user(
+                "SUBMISSION_ARTIFACT_EMPTY",
+                &format!("Artifact `{name}` is empty ({})", path.display()),
+                "Artifacts can't be empty files.",
+                Map::new(),
+            ));
+        }
+        files.insert(name.clone(), (path.clone(), metadata.len()));
+    }
+
+    let client = global.graphql_client().await?;
+    let competition = competition_spec(&client, &args.slug).await?;
+
+    let expected: Vec<&str> = competition
+        .artifacts
+        .iter()
+        .map(|artifact| artifact.name.as_str())
+        .collect();
+    let unknown: Vec<&str> = files
+        .keys()
+        .map(String::as_str)
+        .filter(|name| !expected.contains(name))
+        .collect();
+    if !unknown.is_empty() {
+        return Err(Failure::user(
+            "UNKNOWN_COMPETITION_ARTIFACT",
+            &format!(
+                "The competition has no artifact named {} (it expects {})",
+                names(&unknown),
+                if expected.is_empty() {
+                    "none".to_string()
+                } else {
+                    names(&expected)
+                }
+            ),
+            &format!(
+                "See `aqora competition info {}` for its artifacts.",
+                args.slug
+            ),
+            [("artifacts".to_string(), json!(unknown))]
+                .into_iter()
+                .collect(),
+        ));
+    }
+    let missing: Vec<&str> = expected
+        .iter()
+        .copied()
+        .filter(|name| !files.contains_key(*name))
+        .collect();
+    if !missing.is_empty() {
+        return Err(Failure::user(
+            "MISSING_SUBMISSION_ARTIFACTS",
+            &format!("Missing artifacts: {}", missing.join(", ")),
+            &format!(
+                "Pass {} with --artifact NAME=PATH.",
+                missing
+                    .iter()
+                    .map(|name| format!("--artifact {name}=PATH"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ),
+            [("artifacts".to_string(), json!(missing))]
+                .into_iter()
+                .collect(),
+        ));
+    }
+    if competition.viewer_competitor.is_none() {
+        return Err(Failure::user(
+            "NOT_A_COMPETITION_MEMBER",
+            "You must join the competition to submit to it",
+            "Join the competition on aqora first (or log in with `aqora login`).",
+            Map::new(),
+        ));
+    }
+    if let Some(deadline) = competition.submission_deadline {
+        if deadline_passed(Some(deadline)) {
+            return Err(Failure::user(
+                "SUBMISSION_DEADLINE_PASSED",
+                &format!(
+                    "The submission deadline ({}) has passed",
+                    deadline.to_rfc3339()
+                ),
+                "The competition no longer accepts submissions.",
+                [("deadline".to_string(), json!(deadline))]
+                    .into_iter()
+                    .collect(),
+            ));
+        }
+    }
+    if let Some(quota) = &competition.viewer_submission_quota {
+        if quota.remaining <= 0 {
+            let mut extra: Map<String, Value> = Map::new();
+            extra.insert("limit".into(), json!(quota.limit));
+            extra.insert("resetsAt".into(), json!(quota.resets_at));
+            let until = quota
+                .resets_at
+                .map(|at| format!(" until {}", at.to_rfc3339()))
+                .unwrap_or_default();
+            return Err(Failure::user(
+                "SUBMISSION_LIMIT_REACHED",
+                &format!(
+                    "The daily limit of {} submissions is reached{until}",
+                    quota.limit
+                ),
+                &match quota.resets_at {
+                    Some(at) => format!("Submit again after {}.", at.to_rfc3339()),
+                    None => "Submit again tomorrow.".to_string(),
+                },
+                extra,
+            ));
+        }
+    }
+
+    let submission_id = client
+        .send::<CreateSubmission>(create_submission::Variables {
+            competition_id: competition.id.clone(),
+        })
+        .await?
+        .create_submission
+        .node
+        .id;
+
+    let total: u64 = files.values().map(|(_, size)| size).sum();
+    let pb = if args.json {
+        ProgressBar::hidden()
+    } else {
+        let pb = ProgressBar::new(total);
+        pb.set_style(pretty_bytes());
+        pb
+    };
+    let submitted = async {
+        // In the competition's order, the order `info` lists them in.
+        for name in &expected {
+            let (path, size) = &files[*name];
+            pb.set_message(format!("Uploading {name}"));
+            upload_artifact(&client, &submission_id, name, path, *size, &pb).await?;
+        }
+        pb.set_message("Submitting");
+        let submitted = client
+            .send::<SubmitSubmission>(submit_submission::Variables {
+                submission_id: submission_id.clone(),
+            })
+            .await?
+            .submit_submission;
+        CommandResult::Ok(SubmissionView::from_fields(&submitted)?)
+    }
+    .await;
+    pb.finish_and_clear();
+    let submission = match submitted {
+        Ok(submission) => submission,
+        Err(failure) => {
+            // Don't leave a half-made draft behind.
+            if let Err(err) = client
+                .send::<DeleteSubmission>(delete_submission::Variables {
+                    submission_id: submission_id.clone(),
+                })
+                .await
+            {
+                tracing::warn!("Could not delete the draft submission: {err}");
+            }
+            return Err(failure);
+        }
+    };
+
+    if !args.json {
+        println!("Submitted {}", submission.uuid());
+    }
+    let submission = if args.wait {
+        wait_until_settled(
+            &client,
+            &global,
+            submission,
+            args.timeout.map(Duration::from_secs),
+            args.json,
+        )
+        .await?
+    } else {
+        submission
+    };
+
+    if args.json {
+        print_json(&submission.to_json())
+    } else {
+        if args.wait {
+            print_submission(&submission);
+        } else {
+            println!(
+                "Follow its evaluation with: aqora competition status {} --wait",
+                submission.uuid()
+            );
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn artifacts_are_name_equals_path() {
+        assert_eq!(
+            parse_artifact("circuit.qasm=out/c=1.qasm").unwrap(),
+            ("circuit.qasm".into(), PathBuf::from("out/c=1.qasm"))
+        );
+        assert!(parse_artifact("circuit.qasm").is_err());
+        assert!(parse_artifact("=path").is_err());
+        assert!(parse_artifact("name=").is_err());
+    }
+}

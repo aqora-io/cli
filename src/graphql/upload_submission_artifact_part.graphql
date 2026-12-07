@@ -1,0 +1,11 @@
+mutation UploadSubmissionArtifactPart(
+  $submissionArtifactId: ID!
+  $part: Int!
+  $partSize: Int!
+) {
+  uploadSubmissionArtifactPart(
+    submissionArtifactId: $submissionArtifactId
+    part: $part
+    partSize: $partSize
+  )
+}
