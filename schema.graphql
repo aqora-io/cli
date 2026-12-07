@@ -728,18 +728,22 @@ type Competition implements ForumOwner & Subscribable & Node & Taggable & Reward
 	"""
 	artifacts: [CompetitionArtifact!]!
 	"""
-	The values the profiler measures on every verified submission, in
+	The values the evaluator measures on every accepted submission, in
 	order.
 	"""
 	metrics: [CompetitionMetric!]!
 	"""
-	The notebook accepting or rejecting submissions.
+	The notebook verifying and profiling submissions.
 	"""
-	verifier: CompetitionEvaluator
+	evaluator: CompetitionEvaluator
 	"""
-	The notebook measuring the metrics of verified submissions.
+	The source of an evaluator notebook for the competition's current
+	artifacts and metrics: a marimo notebook declaring them as the `Input`
+	and `Metrics` dataclasses, with `verify` and `profile` functions to
+	implement. A starting point, or the up-to-date types to paste into an
+	evaluator after the artifacts or metrics changed.
 	"""
-	profiler: CompetitionEvaluator
+	evaluatorTemplate: String!
 	"""
 	The submissions, newest first: every submitted one (the leaderboard),
 	and the viewer's own drafts.
@@ -790,8 +794,9 @@ A file every submission to the competition must contain.
 """
 type CompetitionArtifact {
 	"""
-	The file name, unique in the competition (e.g. `circuit.qasm`). It
-	names the artifact in the submission mutations.
+	An identifier (`^[a-z_][a-z0-9_]*$`, not a Python keyword), unique in
+	the competition (e.g. `circuit`). It names the artifact in the
+	submission mutations and is its field of the evaluator's `Input`.
 	"""
 	name: String!
 	"""
@@ -804,7 +809,8 @@ type CompetitionArtifact {
 
 input CompetitionArtifactInput {
 	"""
-	The file name, e.g. `circuit.qasm`.
+	An identifier (`^[a-z_][a-z0-9_]*$`, not a Python keyword), e.g.
+	`circuit`: the artifact's field of the evaluator's `Input`.
 	"""
 	name: String!
 	"""
@@ -874,8 +880,9 @@ type CompetitionEdge {
 }
 
 """
-A notebook of a published workspace version that evaluates submissions:
-the verifier accepts or rejects them, the profiler measures their metrics.
+The notebook of a published workspace version that evaluates submissions:
+its `verify` function accepts or rejects them, its `profile` function
+measures their metrics.
 """
 type CompetitionEvaluator {
 	"""
@@ -892,7 +899,7 @@ input CompetitionEvaluatorInput {
 	"""
 	workspaceVersionId: ID!
 	"""
-	The notebook's path in the workspace version, e.g. `verify.py`.
+	The notebook's path in the workspace version, e.g. `evaluator.py`.
 	"""
 	notebook: String!
 }
@@ -974,12 +981,14 @@ enum CompetitionMembershipKind {
 }
 
 """
-A value the competition's profiler reports about every submission.
+A value the competition's evaluator measures on every accepted
+submission.
 """
 type CompetitionMetric {
 	"""
-	An identifier (`^[a-z_][a-z0-9_]*$`), unique in the competition, that
-	keys the metric in an evaluation's `metrics`.
+	An identifier (`^[a-z_][a-z0-9_]*$`, not a Python keyword), unique in
+	the competition, that keys the metric in an evaluation's `metrics` and
+	is its field of the evaluator's `Metrics`.
 	"""
 	name: String!
 	kind: CompetitionMetricKind!
@@ -1002,8 +1011,9 @@ enum CompetitionMetricDirection {
 
 input CompetitionMetricInput {
 	"""
-	An identifier (`^[a-z_][a-z0-9_]*$`) keying the metric in the metrics
-	the profiler reports.
+	An identifier (`^[a-z_][a-z0-9_]*$`, not a Python keyword) keying the
+	metric in the metrics the evaluator reports: its field of the
+	evaluator's `Metrics`.
 	"""
 	name: String!
 	kind: CompetitionMetricKind!
@@ -1883,14 +1893,14 @@ type EntityVote {
 }
 
 """
-A run of the competition's verifier or profiler on a submission. A
-submission keeps every run; `latest` marks the current one of each kind.
+An evaluation of a submission by the competition's evaluator. A
+submission keeps every one; `latest` marks the current one of each kind.
 """
 type Evaluation implements Node {
 	kind: EvaluationKind!
 	status: EvaluationStatus!
 	"""
-	The metrics the profiler reported, keyed by metric name.
+	The metrics the evaluator measured, keyed by metric name.
 	"""
 	metrics: JSON
 	"""
@@ -1906,19 +1916,22 @@ type Evaluation implements Node {
 	viewerCan(action: Action!, asEntity: UsernameOrID): Boolean!
 	submission: Submission!
 	"""
-	What the notebook said about the submission, e.g. why the verifier
-	rejected it. Only the competitor, the host and the jury can read it.
+	What the evaluator said about the submission, e.g. why it rejected
+	it. Only the competitor, the host and the jury can read it.
 	"""
 	message: String
 }
 
 enum EvaluationKind {
 	"""
-	Accepts or rejects a submission.
+	A full run of the evaluator: its `verify` accepts or rejects the
+	submission, then its `profile` measures an accepted submission's
+	metrics, recorded as a `PROFILER` evaluation.
 	"""
 	VERIFIER
 	"""
-	Measures the competition's metrics on a verified submission.
+	The metrics of an accepted submission: measured by a full run, or by
+	profiling it again after the evaluator changed.
 	"""
 	PROFILER
 }
@@ -1930,17 +1943,18 @@ enum EvaluationStatus {
 	QUEUED
 	RUNNING
 	"""
-	The notebook accepted the submission (verifier) or reported its
-	metrics (profiler).
+	The evaluator accepted the submission, and measured its metrics.
 	"""
 	PASSED
 	"""
-	The notebook rejected the submission.
+	The evaluator rejected the submission (raised `Rejected`).
 	"""
 	REJECTED
 	"""
-	The evaluation couldn't run to completion (an infrastructure or
-	notebook failure). It doesn't count toward the daily submission limit.
+	The evaluation couldn't run to completion (an infrastructure failure,
+	or the evaluator's code failed or is out of date with the
+	competition's artifacts and metrics). It doesn't count toward the
+	daily submission limit.
 	"""
 	ERROR
 }
@@ -2782,6 +2796,13 @@ type Mutation {
 	"""
 	updateCompetitionSubmissionSettings(competitionId: ID!, input: UpdateCompetitionSubmissionSettingsInput!): Competition!
 	"""
+	Create a private workspace whose `evaluator.py` is the competition's
+	evaluator template (see `Competition.evaluatorTemplate`), for its host
+	to implement. Publish a version of it, then set it as the
+	competition's evaluator.
+	"""
+	createCompetitionEvaluatorWorkspace(competitionId: ID!, asEntity: UsernameOrID): Workspace!
+	"""
 	Start a draft submission to a competition, as the viewer or the team
 	they compete as. Upload its artifacts with
 	`createSubmissionArtifact`, then submit it with `submitSubmission`.
@@ -2829,18 +2850,15 @@ type Mutation {
 	"""
 	deleteSubmissionReview(submissionId: ID!): Boolean!
 	"""
-	Report the verdict of a running verifier, returning the evaluation's
-	new status: whether it accepts the
-	submission, and a message for the competitor (e.g. why it was
-	rejected). Called by the verifier notebook with its run's token.
+	Report the outcome of a running evaluation, returning its new status.
+	Called by the `aqora.competitions.evaluate` module the evaluation runs
+	the competition's evaluator notebook with, authenticated by its run's
+	token: `accepted` is whether the evaluator accepted the submission,
+	`message` what it said about it (e.g. why it rejected it), and
+	`metrics`, for an accepted submission of a competition with metrics,
+	an object of the metric names to values of their kind.
 	"""
-	reportVerification(evaluationId: ID!, token: String!, accepted: Boolean!, message: String): EvaluationStatus!
-	"""
-	Report the metrics a running profiler measured, as an object of the
-	competition's metric names to values of their kind. Called by the
-	profiler notebook with its run's token.
-	"""
-	reportProfile(evaluationId: ID!, token: String!, metrics: JSON!, message: String): EvaluationStatus!
+	reportEvaluation(evaluationId: ID!, token: String!, accepted: Boolean!, message: String, metrics: JSON): EvaluationStatus!
 }
 
 """
@@ -4067,11 +4085,12 @@ type Submission implements Node {
 	"""
 	evaluations: [Evaluation!]!
 	"""
-	The current run of the competition's verifier.
+	The current verdict of the competition's evaluator.
 	"""
 	verification: Evaluation
 	"""
-	The current run of the competition's profiler.
+	The current metrics of the submission, as the competition's evaluator
+	measured them.
 	"""
 	profile: Evaluation
 	"""
@@ -4501,14 +4520,12 @@ input UpdateCompetitionSubmissionSettingsInput {
 	"""
 	maxSubmissionsPerDay: Int
 	"""
-	The notebook accepting or rejecting submissions.
+	The notebook verifying and profiling submissions (see
+	`Competition.evaluatorTemplate`). Changing it profiles every accepted
+	submission again, and evaluates in full those never evaluated or
+	whose evaluation erred.
 	"""
-	verifier: CompetitionEvaluatorInput
-	"""
-	The notebook measuring the metrics of verified submissions. Changing it
-	profiles every verified submission again.
-	"""
-	profiler: CompetitionEvaluatorInput
+	evaluator: CompetitionEvaluatorInput
 	"""
 	Replaces the artifacts, in order. Artifacts are matched by name: a
 	removed artifact is deleted along with the files submitted for it.
