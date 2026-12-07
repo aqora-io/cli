@@ -14,7 +14,6 @@ enum Action {
 	CREATE_COMPETITION
 	CREATE_COMPETITION_RULE_AGREEMENT
 	CREATE_COMPETITION_TEAM_REQUEST
-	CREATE_COMPETITION_STAGE
 	CREATE_DATA_CATALOG
 	CREATE_DATA_CATALOG_DATASET
 	CREATE_DATASET
@@ -26,12 +25,10 @@ enum Action {
 	CREATE_FORUM
 	CREATE_OAUTH_2_CONFIG
 	CREATE_ORGANIZATION
-	CREATE_PROJECT_VERSION_APPROVAL
 	CREATE_SUBJECT_SUBSCRIPTION
-	CREATE_SUBMISSION_VERSION
+	CREATE_SUBMISSION
 	CREATE_TAG
 	CREATE_TOPIC
-	CREATE_USE_CASE_VERSION
 	CREATE_WORKSPACE
 	CREATE_WORKSPACE_VERSION
 	DELETE_BLOG_ARTICLE
@@ -48,8 +45,8 @@ enum Action {
 	DELETE_FORUM
 	DELETE_OAUTH_2_CONFIG
 	DELETE_ORGANIZATION
-	DELETE_PROJECT_VERSION_APPROVAL
 	DELETE_SUBJECT_SUBSCRIPTION
+	DELETE_SUBMISSION
 	DELETE_TAG
 	DELETE_TOPIC
 	DELETE_USER
@@ -69,10 +66,8 @@ enum Action {
 	READ_COMMENT
 	READ_COMPETITION
 	READ_COMPETITION_MEMBERSHIP
-	READ_COMPETITION_PRIVATE_APPROVAL
 	READ_COMPETITION_RULE
 	READ_COMPETITION_RULE_AGREEMENT
-	READ_COMPETITION_SCORING_CRITERION
 	READ_DATA_CATALOG
 	READ_DATASET
 	READ_DATASET_MEMBER
@@ -87,32 +82,28 @@ enum Action {
 	READ_OAUTH_2_CONFIG
 	READ_OAUTH_2_CONFIG_SECRET
 	READ_PAPER_AUTHOR_EMAILS
-	READ_PROJECT_VERSION
-	READ_PROJECT_VERSION_APPROVAL
-	READ_PROJECT_VERSION_APPROVAL_SCORE
-	READ_PROJECT_VERSION_EVALUATION
-	READ_PROJECT_VERSION_FILE
 	READ_PROVIDER_JOB
 	READ_PROVIDER_PLATFORM_MEMBERSHIP
 	READ_RESOURCE_USAGE
 	READ_STORAGE
 	READ_SUBJECT_SUBSCRIPTION
 	READ_SUBMISSION
+	READ_SUBMISSION_CONTENT
+	READ_SUBMISSION_REVIEW
 	READ_TOPIC
 	READ_USER_EMAIL
 	READ_USER_NOTIFICATIONS
 	READ_USER_PERMISSIONS
 	READ_WORKSPACE
 	READ_WORKSPACE_VERSION
-	REEVALUATE_COMPETITION
 	REMOVE_COMPETITION_JURY
 	REMOVE_COMPETITION_MEMBER
-	REMOVE_COMPETITION_STAGE
 	REMOVE_EVENT_COMPETITION
 	REMOVE_EVENT_MEMBER
 	REMOVE_ORGANIZATION_MEMBER
 	REMOVE_PROVIDER_PLATFORM_MEMBER
 	REQUEST_PAPER_ASSESSMENT
+	REVIEW_SUBMISSION
 	SEND_COMPETITION_TEAM_REQUEST_MESSAGE
 	SET_COMPETITION_ORDERING_PRIORITY
 	SET_EVENT_ORDERING_PRIORITY
@@ -128,7 +119,6 @@ enum Action {
 	UPDATE_COMPETITION
 	UPDATE_COMPETITION_MEMBER
 	UPDATE_COMPETITION_TEAM_REQUEST
-	UPDATE_COMPETITION_STAGE
 	UPDATE_DATA_CATALOG
 	UPDATE_DATASET
 	UPDATE_DATASET_MEMBER
@@ -138,9 +128,7 @@ enum Action {
 	UPDATE_OAUTH_2_CONFIG
 	UPDATE_ORGANIZATION
 	UPDATE_ORGANIZATION_MEMBERSHIP
-	UPDATE_PROJECT_VERSION
-	UPDATE_PROJECT_VERSION_APPROVAL
-	UPDATE_PROJECT_VERSION_FILE
+	UPDATE_SUBMISSION
 	UPDATE_TOPIC
 	UPDATE_USER
 	UPDATE_WORKSPACE
@@ -269,18 +257,6 @@ enum AnnouncementKind {
 input AnnouncementQueryFilters {
 	active: Boolean! = true
 	announcementKind: AnnouncementKind = null
-}
-
-enum ApprovalFilter {
-	HAS_ANY
-	HAS_MINE
-	AWAITING_ANY
-	AWAITING_MINE
-}
-
-enum ArchiveKind {
-	TAR
-	ZIP
 }
 
 type AudienceGroup {
@@ -549,6 +525,22 @@ enum Badge {
 	Q-volution Hackathon 2026 -- Option Pricing in Finance
 	"""
 	QVOLUTION_26_FINANCE
+	"""
+	GIC 2026 Mitsubishi
+	"""
+	GIC26_MITSUBISHI
+	"""
+	GIC 2026 Qbraid Mitre Jones
+	"""
+	GIC26_QBRAID_MITRE_JONES
+	"""
+	GIC 2026 Quantum Computing Inc
+	"""
+	GIC26_QUANTUM_COMPUTING_INC
+	"""
+	GIC 2026 US DOE
+	"""
+	GIC26USDOE
 	UNKNOWN
 }
 
@@ -649,17 +641,11 @@ input CloneWorkspaceVersionInput {
 	"""
 	version: Semver
 	"""
-	Clone as a starting point for this competition (track). The source must
-	be one of the track's templates (or itself derive from one), the viewer
-	must be a member of the track, and the clone's owner is forced to the
-	viewer's team for the track — `asEntity` must be omitted.
-	"""
-	competitionId: ID
-	"""
 	Visibility for the target workspace when it is *created* (the target
 	owner has no workspace with the target slug). Ignored when cloning into
 	an existing workspace, whose own visibility is preserved. Defaults to
-	the source workspace's visibility.
+	the source workspace's visibility. A clone of a private workspace must
+	be private, whether the target workspace is created or existing.
 	"""
 	private: Boolean
 }
@@ -718,6 +704,18 @@ type Competition implements ForumOwner & Subscribable & Node & Taggable & Reward
 	createdAt: DateTime!
 	visibility: ActivityVisibility!
 	useLegacyDescription: Boolean
+	"""
+	No submission can be created or submitted after the deadline.
+	"""
+	submissionDeadline: DateTime
+	"""
+	Markdown shown to competitors before they submit.
+	"""
+	submissionPreamble: String
+	"""
+	How many submissions a competitor can submit over any day.
+	"""
+	maxSubmissionsPerDay: Int
 	id: ID!
 	forumOwnerKind: ForumOwnerKind!
 	description: String
@@ -725,25 +723,51 @@ type Competition implements ForumOwner & Subscribable & Node & Taggable & Reward
 	about: String
 	gettingStarted: String
 	event(slug: String!): EventCompetition!
+	"""
+	The files every submission must contain, in order.
+	"""
+	artifacts: [CompetitionArtifact!]!
+	"""
+	The values the profiler measures on every verified submission, in
+	order.
+	"""
+	metrics: [CompetitionMetric!]!
+	"""
+	The notebook accepting or rejecting submissions.
+	"""
+	verifier: CompetitionEvaluator
+	"""
+	The notebook measuring the metrics of verified submissions.
+	"""
+	profiler: CompetitionEvaluator
+	"""
+	The submissions, newest first: every submitted one (the leaderboard),
+	and the viewer's own drafts.
+	"""
+	submissions(		after: String,		before: String,		first: Int,		last: Int,
+		"""
+		Only the submissions of this competitor (a user or a team).
+		"""
+		entityId: ID,		status: SubmissionStatus
+	): SubmissionConnection!
+	"""
+	The entity the viewer competes as: the team they joined the
+	competition as, or themselves. None unless they are a competitor.
+	"""
+	viewerCompetitor: Entity
+	"""
+	How many more submissions the viewer's competitor can submit today,
+	when the competition limits them.
+	"""
+	viewerSubmissionQuota: SubmissionQuota
 	isPrivate: Boolean!
 	viewerCan(action: Action!, asEntity: UsernameOrID): Boolean!
 	host: Entity!
-	useCase: UseCase!
 	latestRule: CompetitionRule!
 	rules(after: String, before: String, first: Int, last: Int): CompetitionRuleConnection!
 	entityRuleAgreements(after: String, before: String, first: Int, last: Int, entity: UsernameOrID, latest: Boolean): CompetitionRuleAgreementConnection!
 	banner: Url
 	thumbnail: Url
-	leaderboard(after: String, before: String, first: Int, last: Int, stage: Int): SubmissionRankingConnection!
-	currentStage: CompetitionStage!
-	stage(stage: Int): CompetitionStage
-	stages(after: String, before: String, first: Int, last: Int, hasLeaderboard: Boolean, requiresApproval: Boolean): CompetitionStageConnection!
-	hasLeaderboard: Boolean!
-	requiresApproval: Boolean!
-	showMetric: Boolean! @deprecated(reason: "Use currentStage.showMetric instead")
-	submissions(after: String, before: String, first: Int, last: Int, entityId: ID, approvalFilter: ApprovalFilter, stage: Int): SubmissionConnection!
-	hasSubmissions: Boolean!
-	submission(entity: UsernameOrID): Submission
 	forum: Forum!
 	timeline: Timeline
 	membership(entity: UsernameOrID): CompetitionMembership
@@ -753,21 +777,41 @@ type Competition implements ForumOwner & Subscribable & Node & Taggable & Reward
 	jury(after: String, before: String, first: Int, last: Int): CompetitionJuryConnection!
 	datasets(after: String, before: String, first: Int, last: Int): CompetitionDatasetConnection!
 	"""
-	Published workspace versions participants clone to get started.
-	"""
-	templates(after: String, before: String, first: Int, last: Int): CompetitionTemplateConnection!
-	"""
 	The events (challenges) this competition belongs to.
 	"""
 	events(after: String, before: String, first: Int, last: Int): EventCompetitionConnection!
-	"""
-	The viewer's team's most recent workspace cloned from this track's
-	templates.
-	"""
-	viewerWorkspace: Workspace
 	teamRequests(after: String, before: String, first: Int, last: Int, isOrganization: Boolean): CompetitionTeamRequestConnection!
 	rewards(after: String, before: String, first: Int, last: Int): RewardConnection!
 	audienceGroups(before: String, after: String, first: Int, last: Int): AudienceGroupConnection!
+}
+
+"""
+A file every submission to the competition must contain.
+"""
+type CompetitionArtifact {
+	"""
+	The file name, unique in the competition (e.g. `circuit.qasm`). It
+	names the artifact in the submission mutations.
+	"""
+	name: String!
+	"""
+	The media type the file is expected to have.
+	"""
+	contentType: String!
+	description: String
+	order: Int!
+}
+
+input CompetitionArtifactInput {
+	"""
+	The file name, e.g. `circuit.qasm`.
+	"""
+	name: String!
+	"""
+	The media type the file is expected to have.
+	"""
+	contentType: String! = "application/octet-stream"
+	description: String
 }
 
 type CompetitionConnection {
@@ -827,6 +871,30 @@ type CompetitionEdge {
 	A cursor for use in pagination
 	"""
 	cursor: String!
+}
+
+"""
+A notebook of a published workspace version that evaluates submissions:
+the verifier accepts or rejects them, the profiler measures their metrics.
+"""
+type CompetitionEvaluator {
+	"""
+	The notebook's path in the workspace version.
+	"""
+	notebook: String!
+	workspaceVersionId: ID!
+	workspaceVersion: WorkspaceVersion
+}
+
+input CompetitionEvaluatorInput {
+	"""
+	A published workspace version.
+	"""
+	workspaceVersionId: ID!
+	"""
+	The notebook's path in the workspace version, e.g. `verify.py`.
+	"""
+	notebook: String!
 }
 
 type CompetitionJuryConnection {
@@ -903,6 +971,51 @@ type CompetitionMembershipEdge {
 enum CompetitionMembershipKind {
 	HOST
 	PARTICIPANT
+}
+
+"""
+A value the competition's profiler reports about every submission.
+"""
+type CompetitionMetric {
+	"""
+	An identifier (`^[a-z_][a-z0-9_]*$`), unique in the competition, that
+	keys the metric in an evaluation's `metrics`.
+	"""
+	name: String!
+	kind: CompetitionMetricKind!
+	direction: CompetitionMetricDirection!
+	description: String
+	order: Int!
+}
+
+"""
+Which way a metric ranks submissions on the leaderboard.
+"""
+enum CompetitionMetricDirection {
+	HIGHER_IS_BETTER
+	LOWER_IS_BETTER
+	"""
+	The metric is informative and doesn't rank submissions.
+	"""
+	NONE
+}
+
+input CompetitionMetricInput {
+	"""
+	An identifier (`^[a-z_][a-z0-9_]*$`) keying the metric in the metrics
+	the profiler reports.
+	"""
+	name: String!
+	kind: CompetitionMetricKind!
+	direction: CompetitionMetricDirection! = NONE
+	description: String
+}
+
+enum CompetitionMetricKind {
+	INTEGER
+	FLOAT
+	BOOLEAN
+	STRING
 }
 
 input CompetitionQueryFilters {
@@ -982,72 +1095,6 @@ type CompetitionRuleEdge {
 	cursor: String!
 }
 
-type CompetitionScoringCriterion implements Node {
-	title: String!
-	order: Int!
-	description: String
-	weight: Float!
-	id: ID!
-	viewerCan(action: Action!, asEntity: UsernameOrID): Boolean!
-	stage: CompetitionStage!
-	competition: Competition!
-}
-
-type CompetitionStage implements Node {
-	requiresApproval: Boolean!
-	noCode: Boolean!
-	useJuryScore: Boolean!
-	showMetric: Boolean!
-	privateApprovals: Boolean!
-	createdAt: DateTime!
-	validUntil: DateTime
-	"""
-	Submissions to this stage are rejected from this time on.
-	"""
-	submissionDeadline: DateTime
-	id: ID!
-	viewerCan(action: Action!, asEntity: UsernameOrID): Boolean!
-	seq: Int!
-	hasLeaderboard: Boolean!
-	isActive: Boolean!
-	competition: Competition!
-	events(after: String, before: String, first: Int, last: Int): EventCompetitionConnection!
-	submissionPreamble: String
-	leaderboard(after: String, before: String, first: Int, last: Int): SubmissionRankingConnection!
-	submissions(after: String, before: String, first: Int, last: Int): SubmissionConnection!
-	submission(entity: UsernameOrID): Submission
-	scoringCriteria: [CompetitionScoringCriterion!]!
-}
-
-type CompetitionStageConnection {
-	"""
-	Information to aid in pagination.
-	"""
-	pageInfo: PageInfo!
-	"""
-	A list of edges.
-	"""
-	edges: [CompetitionStageEdge!]!
-	"""
-	A list of nodes.
-	"""
-	nodes: [CompetitionStage!]!
-}
-
-"""
-An edge in a connection.
-"""
-type CompetitionStageEdge {
-	"""
-	The item at the end of the edge
-	"""
-	node: CompetitionStage!
-	"""
-	A cursor for use in pagination
-	"""
-	cursor: String!
-}
-
 type CompetitionSubscription implements SubjectSubscription & Node {
 	createdAt: DateTime!
 	viewerCan(action: Action!, asEntity: UsernameOrID): Boolean!
@@ -1100,35 +1147,6 @@ type CompetitionTeamRequestEdge {
 	cursor: String!
 }
 
-type CompetitionTemplateConnection {
-	"""
-	Information to aid in pagination.
-	"""
-	pageInfo: PageInfo!
-	"""
-	A list of edges.
-	"""
-	edges: [CompetitionTemplateConnectionEdge!]!
-	"""
-	A list of nodes.
-	"""
-	nodes: [WorkspaceVersion!]!
-}
-
-"""
-An edge in a connection.
-"""
-type CompetitionTemplateConnectionEdge {
-	"""
-	The item at the end of the edge
-	"""
-	node: WorkspaceVersion!
-	"""
-	A cursor for use in pagination
-	"""
-	cursor: String!
-}
-
 input CreateAnnouncementInput {
 	kind: AnnouncementKind!
 	badge: String
@@ -1165,35 +1183,6 @@ input CreateCompetitionInput {
 	thumbnail: Upload
 	visibility: ActivityVisibility! = UNAUTHENTICATED
 	tags: [String!]!
-	"""
-	Message shown to participants before they submit a solution.
-	"""
-	submissionPreamble: String = null
-	"""
-	Enables jury system on competition
-	"""
-	requiresApproval: Boolean! = false
-	"""
-	Enables no-code system on competition. Requires jury system to work.
-	"""
-	noCode: Boolean! = false
-	"""
-	Use average jury score instead of automated use-case metric. Requires jury system to work.
-	"""
-	useJuryScore: Boolean! = false
-	"""
-	Show automated use-case metric.
-	"""
-	showMetric: Boolean! = true
-	"""
-	Only allow the competition host, the reviewer and the submission author to see the approval
-	score.
-	"""
-	privateApprovals: Boolean! = true
-	"""
-	Submissions to this stage are rejected from this time on.
-	"""
-	submissionDeadline: DateTime = null
 	timeline: CreateTimelineInput
 	rewards: [RewardInput!]
 	about: String
@@ -1205,38 +1194,6 @@ input CreateCompetitionInput {
 	descriptions.
 	"""
 	useLegacyDescription: Boolean
-}
-
-input CreateCompetitionStageInput {
-	"""
-	Enables jury system on competition
-	"""
-	requiresApproval: Boolean! = false
-	"""
-	Enables no-code system on competition. Requires jury system to work.
-	"""
-	noCode: Boolean! = false
-	"""
-	Use average jury score instead of automated use-case metric. Requires jury system to work.
-	"""
-	useJuryScore: Boolean! = false
-	"""
-	Show automated use-case metric.
-	"""
-	showMetric: Boolean! = true
-	"""
-	Only allow the competition host, the reviewer and the submission author to see the approval
-	score.
-	"""
-	privateApprovals: Boolean! = true
-	"""
-	Message shown to participants before they submit a solution.
-	"""
-	submissionPreamble: String = null
-	"""
-	Submissions to this stage are rejected from this time on.
-	"""
-	submissionDeadline: DateTime = null
 }
 
 input CreateCompetitionTeamRequestInput {
@@ -1294,11 +1251,6 @@ input CreateForumInput {
 	guidelines: String
 	icon: Upload
 	orderingPriority: Int
-}
-
-type CreateMultipartUploadResponse {
-	uploadId: String!
-	urls: [Url!]! @deprecated
 }
 
 input CreateOauth2ConfigInput {
@@ -1837,12 +1789,8 @@ interface Entity {
 	createdAt: DateTime!
 	viewerCan(action: Action!, asEntity: UsernameOrID): Boolean!
 	can(action: Action!, on: ID, actingAs: UsernameOrID): Boolean!
-	submissions(after: String, before: String, first: Int, last: Int, competitionId: ID, allStages: Boolean): SubmissionConnection!
 	badges(after: String, before: String, first: Int, last: Int): EntityBadgeConnection!
 	subjectSubscriptions(kinds: [SubjectKind!], after: String, before: String, first: Int, last: Int): SubjectSubscriptionConnection!
-	projectVersionApprovals(projectVersionId: UUID, after: String, before: String, first: Int, last: Int): ProjectVersionApprovalConnection!
-	points: Int!
-	rank: Int!
 	competitions(after: String, before: String, first: Int, last: Int, filters: CompetitionQueryFilters): CompetitionConnection!
 	events(after: String, before: String, first: Int, last: Int, filters: EventQueryFilters): EventConnection!
 	datasets(after: String, before: String, first: Int, last: Int, filters: DatasetQueryFilters): DatasetConnection!
@@ -1854,7 +1802,6 @@ interface Entity {
 }
 
 enum EntityActivitiesConnectionKind {
-	SUBMISSION
 	TOPIC
 	COMMENT
 	DATASET
@@ -1935,6 +1882,69 @@ type EntityVote {
 	subject: VotableEdge!
 }
 
+"""
+A run of the competition's verifier or profiler on a submission. A
+submission keeps every run; `latest` marks the current one of each kind.
+"""
+type Evaluation implements Node {
+	kind: EvaluationKind!
+	status: EvaluationStatus!
+	"""
+	The metrics the profiler reported, keyed by metric name.
+	"""
+	metrics: JSON
+	"""
+	How many times the evaluation was retried after an infrastructure
+	failure.
+	"""
+	attempt: Int!
+	latest: Boolean!
+	createdAt: DateTime!
+	startedAt: DateTime
+	finishedAt: DateTime
+	id: ID!
+	viewerCan(action: Action!, asEntity: UsernameOrID): Boolean!
+	submission: Submission!
+	"""
+	What the notebook said about the submission, e.g. why the verifier
+	rejected it. Only the competitor, the host and the jury can read it.
+	"""
+	message: String
+}
+
+enum EvaluationKind {
+	"""
+	Accepts or rejects a submission.
+	"""
+	VERIFIER
+	"""
+	Measures the competition's metrics on a verified submission.
+	"""
+	PROFILER
+}
+
+enum EvaluationStatus {
+	"""
+	Waiting to run.
+	"""
+	QUEUED
+	RUNNING
+	"""
+	The notebook accepted the submission (verifier) or reported its
+	metrics (profiler).
+	"""
+	PASSED
+	"""
+	The notebook rejected the submission.
+	"""
+	REJECTED
+	"""
+	The evaluation couldn't run to completion (an infrastructure or
+	notebook failure). It doesn't count toward the daily submission limit.
+	"""
+	ERROR
+}
+
 type Event implements ForumOwner & Node & Taggable & Rewardable {
 	slug: String!
 	title: String!
@@ -1976,6 +1986,16 @@ type EventCompetition implements Node {
 	id: ID!
 	competition: Competition!
 	event: Event!
+	"""
+	Whether the members of the competition can read the event. Only the
+	members of a private competition can.
+	"""
+	membersCanReadEvent: Boolean!
+	"""
+	Whether the members of the event can read the competition. Only the
+	members of a private event can.
+	"""
+	eventMembersCanReadCompetition: Boolean!
 	viewerCan(action: Action!, asEntity: UsernameOrID): Boolean!
 }
 
@@ -2285,62 +2305,16 @@ enum EventStatus {
 	UPCOMING
 }
 
-type FileBrowser {
-	readDir(path: String, first: Int, after: String): FileBrowserEntryConnection!
-	readMeta(path: String): FileBrowserEntry
-}
-
-type FileBrowserDirectoryEntry implements FileBrowserEntry {
-	name: String!
-	kind: FileBrowserEntryKind!
-}
-
-interface FileBrowserEntry {
-	name: String!
-	kind: FileBrowserEntryKind!
-}
-
-type FileBrowserEntryConnection {
-	"""
-	Information to aid in pagination.
-	"""
-	pageInfo: PageInfo!
-	"""
-	A list of edges.
-	"""
-	edges: [FileBrowserEntryEdge!]!
-	"""
-	A list of nodes.
-	"""
-	nodes: [FileBrowserEntry!]!
-}
-
-"""
-An edge in a connection.
-"""
-type FileBrowserEntryEdge {
-	"""
-	The item at the end of the edge
-	"""
-	node: FileBrowserEntry!
-	"""
-	A cursor for use in pagination
-	"""
-	cursor: String!
-}
-
-enum FileBrowserEntryKind {
-	FILE
-	DIRECTORY
-}
-
-type FileBrowserFileEntry implements FileBrowserEntry {
-	name: String!
-	contentType: String!
-	mode: Int!
-	contentLength: Int!
-	kind: FileBrowserEntryKind!
-	downloadUrl: Url!
+enum ExperienceLevel {
+	INTERN
+	JUNIOR
+	MID
+	SENIOR
+	LEAD
+	PRINCIPAL
+	MANAGER
+	DIRECTOR
+	EXECUTIVE
 }
 
 type FinishUploadFile {
@@ -2425,37 +2399,6 @@ type ForumSubscription implements SubjectSubscription & Node {
 	subject: Subscribable!
 }
 
-type GlobalLeaderboardConnection {
-	"""
-	Information to aid in pagination.
-	"""
-	pageInfo: PageInfo!
-	"""
-	A list of edges.
-	"""
-	edges: [GlobalLeaderboardEdge!]!
-	"""
-	A list of nodes.
-	"""
-	nodes: [Entity!]!
-}
-
-"""
-An edge in a connection.
-"""
-type GlobalLeaderboardEdge {
-	"""
-	The item at the end of the edge
-	"""
-	node: Entity!
-	rank: Int!
-	points: Int!
-	"""
-	A cursor for use in pagination
-	"""
-	cursor: String!
-}
-
 input ImportWorkspaceVersionFileInput {
 	"""
 	The `key` from `initWorkspaceVersionFileUpload`, once the file is
@@ -2535,20 +2478,6 @@ type Mutation {
 	updateCompetition(id: ID!, input: UpdateCompetitionInput!): CompetitionEdge!
 	deleteCompetition(id: ID!): ID!
 	setCompetitionOrderingPriority(id: ID!, priority: Int!): CompetitionEdge!
-	createSubmissionVersion(competitionId: ID!, input: UpdateSubmissionInput!, asEntity: UsernameOrID): ProjectVersionEdge!
-	validateSubmissionVersion(projectVersionId: ID!): ProjectVersionEdge!
-	"""
-	Submit files for a "no-code" competition. This feature is not available for regular
-	competitions.
-	"""
-	uploadNoCodeSubmissionVersion(competitionId: ID!, input: UploadNoCodeSubmissionInput!, asEntity: UsernameOrID): ProjectVersionEdge!
-	"""
-	Replace the set of published workspace versions linked to the viewer's
-	(team's) submission for a simple/no-code competition. The submission (and
-	an empty placeholder version) is created if it doesn't exist yet, so a
-	link-only submission still surfaces in the leaderboard/approval flows.
-	"""
-	setSubmissionWorkspaceVersions(competitionId: ID!, workspaceVersionIds: [ID!]!, asEntity: UsernameOrID): Submission!
 	createTopic(forumId: ID!, input: CreateTopicInput!): TopicEdge!
 	updateTopic(id: ID!, input: UpdateTopicInput!): Topic!
 	deleteTopic(id: ID!): ID!
@@ -2573,8 +2502,6 @@ type Mutation {
 	the session cannot hold one.
 	"""
 	revokeOauth2Client(clientId: String!): Boolean!
-	createUseCaseVersion(competitionId: ID!, input: UpdateUseCaseInput!): ProjectVersionEdge!
-	validateUseCaseVersion(projectVersionId: ID!): ProjectVersionEdge!
 	awardBadge(entityId: ID!, badge: Badge!): EntityBadgeEdge!
 	withdrawBadge(id: ID!): ID!
 	agreeToCompetitionRule(competition: ID!, asEntity: UsernameOrID): CompetitionRuleAgreement!
@@ -2607,9 +2534,8 @@ type Mutation {
 	addEventCompetition(eventId: ID!, competitionId: ID!): EventCompetitionEdge!
 	removeEventCompetition(id: ID!): ID!
 	pinEventCompetition(eventId: ID!, competitionId: ID!): EventCompetitionEdge!
-	createProjectVersionFileMultipartUpload(id: ID!, chunks: [Int!]! = [] @deprecated, contentType: String = null @deprecated): CreateMultipartUploadResponse!
-	uploadProjectVersionFilePart(id: ID!, uploadId: String!, chunk: Int!, chunkLen: Int!): Url!
-	completeProjectVersionFileMultipartUpload(id: ID!, uploadId: String!, eTags: [String!]!): ProjectVersionFile!
+	updateEventCompetition(eventId: ID!, competitionId: ID!, membersCanReadEvent: Boolean!): EventCompetitionEdge!
+	updateCompetitionEvent(competitionId: ID!, eventId: ID!, eventMembersCanReadCompetition: Boolean!): EventCompetitionEdge!
 	createTag(input: CreateTagInput!, entityId: ID!): TagEdge!
 	deleteTag(tagId: ID!): ID!
 	initUploadFile(input: InitUploadFileInput!): InitUploadFile!
@@ -2621,9 +2547,6 @@ type Mutation {
 	deleteForum(id: ID!): ID!
 	subscribeToSubject(subject: ID!, asEntity: UsernameOrID): SubjectSubscriptionEdge!
 	unsubscribeFromSubject(subscription: ID!): ID!
-	createProjectVersionApproval(projectVersionId: ID!, input: ProjectVersionApprovalInput!): ProjectVersionApprovalEdge!
-	updateProjectVersionApproval(projectVersionApprovalId: ID!, input: ProjectVersionApprovalInput!): ProjectVersionApprovalEdge!
-	deleteProjectVersionApproval(projectVersionApprovalId: ID!): ID!
 	"""
 	Reserves a provider model upload and returns a presigned URL for it.
 	The upload is owned by `asEntity` (the viewer when omitted) and jobs
@@ -2725,19 +2648,6 @@ type Mutation {
 	deleteOauth2Config(oauth2ConfigId: ID!): ID!
 	addCompetitionJury(competitionId: ID!, entityId: ID!): CompetitionJuryEdge!
 	removeCompetitionJury(competitionId: ID!, entityId: ID!): Entity!
-	"""
-	Archive currently active leaderboard into a new stage, creating a new empty leaderboard.
-	Returns previously active leaderboard.
-	"""
-	createCompetitionStage(competitionId: ID!, input: CreateCompetitionStageInput!): CompetitionStageEdge!
-	updateCompetitionStage(stageId: ID!, input: UpdateCompetitionStageInput!): CompetitionStageEdge!
-	"""
-	Withdraw currently active leaderboard if it is still empty, making last stage the currently
-	active leaderboard. Useful when a new stage was created by error.
-	Returns previously staged leaderboard that now became active.
-	"""
-	removeCompetitionStage(stageId: ID!): Competition!
-	reevaluateCompetitionStage(competitionId: ID!, stage: Int): CompetitionStageEdge!
 	createCompetitionTeamRequest(competitionId: ID!, input: CreateCompetitionTeamRequestInput!): CompetitionTeamRequestEdge!
 	updateCompetitionTeamRequest(competitionTeamRequestId: ID!, input: UpdateCompetitionTeamRequestInput!): CompetitionTeamRequest!
 	deleteCompetitionTeamRequest(competitionTeamRequestId: ID!): ID!
@@ -2867,6 +2777,70 @@ type Mutation {
 	added to their ORCID record or to OpenAlex. It runs in the background.
 	"""
 	refreshOrcidPapers: User!
+	"""
+	Set what a competition asks of its submissions.
+	"""
+	updateCompetitionSubmissionSettings(competitionId: ID!, input: UpdateCompetitionSubmissionSettingsInput!): Competition!
+	"""
+	Start a draft submission to a competition, as the viewer or the team
+	they compete as. Upload its artifacts with
+	`createSubmissionArtifact`, then submit it with `submitSubmission`.
+	"""
+	createSubmission(competitionId: ID!, sourceWorkspaceVersionId: ID): SubmissionEdge!
+	"""
+	Start uploading the file of the competition artifact `name` of a draft,
+	replacing the file uploaded for it before, if any. Upload it in parts
+	with `uploadSubmissionArtifactPart`, then complete it with
+	`completeSubmissionArtifact`.
+	"""
+	createSubmissionArtifact(		submissionId: ID!,		name: String!,
+		"""
+		The file's media type, the artifact's by default.
+		"""
+		contentType: String
+	): SubmissionArtifact!
+	"""
+	A short-lived URL to HTTP PUT the part `part` (from 0) of a submission
+	artifact to. Returns the part's ETag in its `ETag` header.
+	"""
+	uploadSubmissionArtifactPart(submissionArtifactId: ID!, part: Int!, partSize: Int!): Url!
+	"""
+	Complete the upload of a submission artifact with the ETags of its
+	parts, in order.
+	"""
+	completeSubmissionArtifact(submissionArtifactId: ID!, eTags: [String!]!): SubmissionArtifact!
+	"""
+	Delete a draft submission and its artifacts.
+	"""
+	deleteSubmission(submissionId: ID!): ID!
+	"""
+	Submit a draft for evaluation, once every competition artifact is
+	uploaded. Fails when the deadline passed or the competitor reached the
+	competition's daily limit (see `Competition.viewerSubmissionQuota`).
+	"""
+	submitSubmission(submissionId: ID!): Submission!
+	"""
+	Score and comment a submitted submission, as a member of the jury.
+	Replaces the viewer's previous review of it.
+	"""
+	reviewSubmission(submissionId: ID!, input: SubmissionReviewInput!): SubmissionReview!
+	"""
+	Delete the viewer's review of a submission.
+	"""
+	deleteSubmissionReview(submissionId: ID!): Boolean!
+	"""
+	Report the verdict of a running verifier, returning the evaluation's
+	new status: whether it accepts the
+	submission, and a message for the competitor (e.g. why it was
+	rejected). Called by the verifier notebook with its run's token.
+	"""
+	reportVerification(evaluationId: ID!, token: String!, accepted: Boolean!, message: String): EvaluationStatus!
+	"""
+	Report the metrics a running profiler measured, as an object of the
+	competition's metric names to values of their kind. Called by the
+	profiler notebook with its run's token.
+	"""
+	reportProfile(evaluationId: ID!, token: String!, metrics: JSON!, message: String): EvaluationStatus!
 }
 
 """
@@ -2886,14 +2860,13 @@ interface Node {
 
 enum NotificationKind {
 	AWARD_BADGE
-	CREATE_SUBMISSION
 	CREATE_TOPIC
 	REPLY_TOPIC
 	CONTENT_MENTIONED
 	REPLY_COMMENT
 	PROMOTIONAL_NEWSLETTER
 	JURY_SELECTED
-	PROJECT_VERSION_APPROVAL_CREATED
+	SUBMISSION_EVALUATED
 	SYSTEM
 }
 
@@ -3097,7 +3070,6 @@ type Organization implements Entity & Node {
 	image: Url
 	imageThumbnail: Url
 	users(after: String, before: String, first: Int, last: Int): OrganizationUserConnection!
-	submissions(after: String, before: String, first: Int, last: Int, competitionId: ID, allStages: Boolean): SubmissionConnection!
 	viewerCan(action: Action!, asEntity: UsernameOrID): Boolean!
 	"""
 	can this user perform the action on the given resource
@@ -3106,9 +3078,6 @@ type Organization implements Entity & Node {
 	badges(after: String, before: String, first: Int, last: Int): EntityBadgeConnection!
 	userMembership(user: UsernameOrID): OrganizationMembership
 	subjectSubscriptions(kinds: [SubjectKind!], after: String, before: String, first: Int, last: Int): SubjectSubscriptionConnection!
-	projectVersionApprovals(projectVersionId: UUID, after: String, before: String, first: Int, last: Int): ProjectVersionApprovalConnection!
-	rank: Int!
-	points: Int!
 	competitions(after: String, before: String, first: Int, last: Int, filters: CompetitionQueryFilters): CompetitionConnection!
 	events(after: String, before: String, first: Int, last: Int, filters: EventQueryFilters): EventConnection!
 	datasets(after: String, before: String, first: Int, last: Int, filters: DatasetQueryFilters): DatasetConnection!
@@ -3525,177 +3494,6 @@ input Permission {
 	actingAs: UsernameOrID
 }
 
-interface Project {
-	id: ID!
-	viewerCan(action: Action!, asEntity: UsernameOrID): Boolean!
-	stage: CompetitionStage!
-	competition: Competition!
-	name: String!
-	latest: ProjectVersion
-	version(version: Semver): ProjectVersion
-	versions(after: String, before: String, first: Int, last: Int): ProjectVersionConnection!
-}
-
-type ProjectVersion implements Node {
-	pythonRequires: String
-	pyprojectToml: String!
-	readme: String
-	version: Semver!
-	latest: Boolean!
-	validatedAt: DateTime
-	createdAt: DateTime!
-	id: ID!
-	viewerCan(action: Action!, asEntity: UsernameOrID): Boolean!
-	entity: Entity!
-	project: Project!
-	files: [ProjectVersionFile!]!
-	fileByKind(kind: ProjectVersionFileKind!): ProjectVersionFile
-	evaluation: ProjectVersionEvaluation
-	approval(entity: UsernameOrID): ProjectVersionApproval
-	approvals(after: String, before: String, first: Int, last: Int): ProjectVersionApprovalConnection!
-	status: ProjectVersionStatus!
-}
-
-type ProjectVersionApproval implements Node {
-	accept: Boolean!
-	notes: String
-	createdAt: DateTime!
-	id: ID!
-	viewerCan(action: Action!, asEntity: UsernameOrID): Boolean!
-	projectVersion: ProjectVersion!
-	entity: Entity!
-	scores: [ProjectVersionApprovalScore!]!
-}
-
-input ProjectVersionApprovalAcceptInput {
-	notes: String
-	scores: [ProjectVersionApprovalScoreInput!]!
-}
-
-type ProjectVersionApprovalConnection {
-	"""
-	Information to aid in pagination.
-	"""
-	pageInfo: PageInfo!
-	"""
-	A list of edges.
-	"""
-	edges: [ProjectVersionApprovalEdge!]!
-	"""
-	A list of nodes.
-	"""
-	nodes: [ProjectVersionApproval!]!
-}
-
-"""
-An edge in a connection.
-"""
-type ProjectVersionApprovalEdge {
-	"""
-	The item at the end of the edge
-	"""
-	node: ProjectVersionApproval!
-	"""
-	A cursor for use in pagination
-	"""
-	cursor: String!
-}
-
-input ProjectVersionApprovalInput @oneOf {
-	accept: ProjectVersionApprovalAcceptInput
-	reject: ProjectVersionApprovalRejectInput
-}
-
-input ProjectVersionApprovalRejectInput {
-	reason: String!
-}
-
-type ProjectVersionApprovalScore implements Node {
-	value: Float
-	id: ID!
-	viewerCan(action: Action!, asEntity: UsernameOrID): Boolean!
-	projectVersionApproval: ProjectVersionApproval!
-	competitionScoringCriterion: CompetitionScoringCriterion!
-}
-
-input ProjectVersionApprovalScoreInput {
-	competitionScoringCriterionId: ID!
-	value: Float
-}
-
-enum ProjectVersionCompressor {
-	GZIP
-	ZSTANDARD
-}
-
-type ProjectVersionConnection {
-	"""
-	Information to aid in pagination.
-	"""
-	pageInfo: PageInfo!
-	"""
-	A list of edges.
-	"""
-	edges: [ProjectVersionEdge!]!
-	"""
-	A list of nodes.
-	"""
-	nodes: [ProjectVersion!]!
-}
-
-"""
-An edge in a connection.
-"""
-type ProjectVersionEdge {
-	"""
-	The item at the end of the edge
-	"""
-	node: ProjectVersion!
-	"""
-	A cursor for use in pagination
-	"""
-	cursor: String!
-}
-
-type ProjectVersionEvaluation implements Node {
-	score: Float
-	error: String
-	latest: Boolean!
-	max: Boolean!
-	finalizedAt: DateTime
-	createdAt: DateTime!
-	id: ID!
-	viewerCan(action: Action!, asEntity: UsernameOrID): Boolean!
-	projectVersion: ProjectVersion!
-	submission: Submission!
-}
-
-type ProjectVersionFile implements Node {
-	kind: ProjectVersionFileKind!
-	id: ID!
-	viewerCan(action: Action!, asEntity: UsernameOrID): Boolean!
-	extension: String
-	projectVersion: ProjectVersion!
-	downloadUrl(archKind: ArchiveKind! = TAR): Url!
-	uploadUrl: Url
-	browse: FileBrowser!
-}
-
-enum ProjectVersionFileKind {
-	DATA
-	PACKAGE
-	TEMPLATE
-	SUBMISSION_EVALUATION
-}
-
-enum ProjectVersionStatus {
-	AWAITING_VALIDATION
-	AWAITING_EVALUATION
-	AWAITING_APPROVAL
-	ERROR
-	OK
-}
-
 enum Provider {
 	SCALEWAY
 	NEXUS
@@ -3943,7 +3741,6 @@ type Query {
 	competitionBySlug(slug: String!): Competition
 	entities(after: String, before: String, first: Int, last: Int, search: String, kinds: [EntityKind!]): EntityConnection!
 	entityByUsername(username: String!): Entity
-	leaderboard(after: String, before: String, first: Int, last: Int, search: String, kinds: [EntityKind!]): GlobalLeaderboardConnection!
 	"""
 	The user or organization this request is authenticated as.
 	"""
@@ -4089,6 +3886,25 @@ interface Rewardable {
 	rewards(before: String, after: String, first: Int, last: Int): RewardConnection!
 }
 
+enum Role {
+	SOFTWARE_ENGINEER
+	TEST_ENGINEER
+	HARDWARE_ENGINEER
+	RF_ENGINEER
+	SYSTEMS_ENGINEER
+	RESEARCH_ENGINEER
+	RESEARCH_SCIENTIST
+	TECHNICIAN
+	POSTDOCTORAL_RESEARCHER
+	PROFESSOR
+	STUDENT
+	PRODUCT_MANAGER
+	OPERATIONS_MANAGER
+	TRAINING_SPECIALIST
+	SALES_ENGINEER
+	MARKETING_MANAGER
+}
+
 enum RunnerCommand {
 	EDIT
 	RUN
@@ -4100,8 +3916,8 @@ enum Scope {
 	DEFAULT
 	READ_COMPETITION
 	READ_DATASET
-	READ_PROJECT
 	READ_WORKSPACE
+	WRITE_WORKSPACE
 	PROVIDER
 	READ_STORAGE
 	WRITE_STORAGE
@@ -4131,6 +3947,8 @@ input SignupUserInput {
 	bio: String
 	image: Upload
 	signup: SignupInput!
+	role: Role
+	experienceLevel: ExperienceLevel
 	subscribePromotionalNewsletter: Boolean
 }
 
@@ -4221,24 +4039,79 @@ type SubjectSubscriptionEdge {
 	cursor: String!
 }
 
-type Submission implements Project & Node {
+type Submission implements Node {
+	status: SubmissionStatus!
+	createdAt: DateTime!
+	submittedAt: DateTime
 	id: ID!
 	viewerCan(action: Action!, asEntity: UsernameOrID): Boolean!
-	latest: ProjectVersion
-	version(version: Semver): ProjectVersion
-	versions(after: String, before: String, first: Int, last: Int): ProjectVersionConnection!
-	"""
-	Published workspace versions linked to this submission as supporting
-	evidence. The link persists across submission versions. The track's jury
-	can read these versions even when the workspace is private.
-	"""
-	workspaceVersions(after: String, before: String, first: Int, last: Int): SubmissionWorkspaceVersionConnection!
-	maxEvaluation: ProjectVersionEvaluation
-	stage: CompetitionStage!
 	competition: Competition!
-	events(after: String, before: String, first: Int, last: Int): EventCompetitionConnection!
+	"""
+	The competitor: a user, or the team they compete as.
+	"""
 	entity: Entity!
+	"""
+	The user who created the submission.
+	"""
+	submittedBy: Entity
+	"""
+	The workspace version the submission was made from, if any.
+	"""
+	sourceWorkspaceVersion: WorkspaceVersion
+	"""
+	The files of the submission, one per uploaded competition artifact.
+	"""
+	artifacts: [SubmissionArtifact!]!
+	"""
+	Every evaluation of the submission, oldest first.
+	"""
+	evaluations: [Evaluation!]!
+	"""
+	The current run of the competition's verifier.
+	"""
+	verification: Evaluation
+	"""
+	The current run of the competition's profiler.
+	"""
+	profile: Evaluation
+	"""
+	The jury's reviews. Only the host and the jury can read them.
+	"""
+	reviews: [SubmissionReview!]!
+	"""
+	The viewer's own review, if they reviewed the submission.
+	"""
+	viewerReview: SubmissionReview
+}
+
+"""
+A file of a submission, for one of the competition's artifacts.
+"""
+type SubmissionArtifact implements Node {
+	"""
+	The size in bytes, once uploaded.
+	"""
+	size: Int
+	contentType: String!
+	"""
+	Whether the upload completed.
+	"""
+	uploaded: Boolean!
+	createdAt: DateTime!
+	id: ID!
+	"""
+	The competition artifact the file is for.
+	"""
+	artifact: CompetitionArtifact!
+	"""
+	The artifact's name, its file name.
+	"""
 	name: String!
+	submission: Submission!
+	"""
+	A short-lived link to download the file, once uploaded.
+	"""
+	downloadUrl: Url
 }
 
 type SubmissionConnection {
@@ -4270,71 +4143,56 @@ type SubmissionEdge {
 	cursor: String!
 }
 
-type SubmissionRankingConnection {
+"""
+How many submissions a competitor has left today.
+"""
+type SubmissionQuota {
 	"""
-	Information to aid in pagination.
+	The maximum number of submissions over any day.
 	"""
-	pageInfo: PageInfo!
+	limit: Int!
 	"""
-	A list of edges.
+	How many more submissions can be submitted now.
 	"""
-	edges: [SubmissionRankingSubmissionEdge!]!
+	remaining: Int!
 	"""
-	A list of nodes.
+	When the next submission counted toward the limit stops counting, if
+	any does.
 	"""
-	nodes: [Submission!]!
+	resetsAt: DateTime
 }
 
 """
-An edge in a connection.
+A jury member's score and comment on a submission. Only the competition's
+host and jury can read reviews.
 """
-type SubmissionRankingSubmissionEdge {
-	"""
-	The item at the end of the edge
-	"""
-	node: Submission!
-	score: Float!
-	rank: Int!
-	projectVersion: ProjectVersion!
+type SubmissionReview implements Node {
+	score: Float
+	comment: String
+	createdAt: DateTime!
+	updatedAt: DateTime!
+	id: ID!
 	submission: Submission!
-	competition: Competition!
-	stage: CompetitionStage!
-	validatedAt: DateTime!
-	entity: Entity!
-	points: Int!
 	"""
-	A cursor for use in pagination
+	The jury member who wrote the review.
 	"""
-	cursor: String!
+	reviewer: Entity!
 }
 
-type SubmissionWorkspaceVersionConnection {
-	"""
-	Information to aid in pagination.
-	"""
-	pageInfo: PageInfo!
-	"""
-	A list of edges.
-	"""
-	edges: [SubmissionWorkspaceVersionConnectionEdge!]!
-	"""
-	A list of nodes.
-	"""
-	nodes: [WorkspaceVersion!]!
+input SubmissionReviewInput {
+	score: Float
+	comment: String
 }
 
-"""
-An edge in a connection.
-"""
-type SubmissionWorkspaceVersionConnectionEdge {
+enum SubmissionStatus {
 	"""
-	The item at the end of the edge
+	Being prepared: artifacts can be uploaded, and the submission deleted.
 	"""
-	node: WorkspaceVersion!
+	DRAFT
 	"""
-	A cursor for use in pagination
+	Submitted for evaluation; it can no longer change.
 	"""
-	cursor: String!
+	SUBMITTED
 }
 
 interface Subscribable {
@@ -4348,7 +4206,6 @@ type Subscription {
 	deletedComments(topicId: ID): DeletedComment!
 	updatedComments(topicId: ID): CommentEdge!
 	datasetVersionUpdate(datasetVersionId: ID!): DatasetVersionUpdate!
-	projectVersionStatusUpdate(competitionId: ID, entityId: ID, projectId: ID, projectVersionId: ID): ProjectVersion!
 	updatedEntity(id: ID): Entity!
 	oauth2Redirect(input: Oauth2RedirectInput!): Oauth2AuthorizationCode!
 	"""
@@ -4358,11 +4215,33 @@ type Subscription {
 	but don't share its owner entity — get live updates too.
 	"""
 	newProviderJobs(entityId: ID, workspaceVersionId: ID): ProviderJob!
+	"""
+	Existing jobs as they change (status, results, cost), scoped like
+	`newProviderJobs`.
+	"""
+	updatedProviderJobs(entityId: ID, workspaceVersionId: ID): ProviderJob!
+	"""
+	The job now and on every change, until it settles: once it has
+	completed with its results stored, or failed, or was cancelled, nothing
+	about it changes any more and the subscription ends.
+	"""
+	providerJobStatus(id: ID!): ProviderJob!
+	"""
+	The competition's submissions as their evaluations change, e.g. to
+	keep a leaderboard live.
+	"""
+	updatedSubmissions(competitionId: ID!): Submission!
+	"""
+	The submission now and on every change, until its evaluations are
+	done: none of them is queued or running any more.
+	"""
+	submissionStatus(id: ID!): Submission!
 	workspaceRunnerStatus(id: ID!): WorkspaceRunner!
 	"""
 	The import's status, now and on every change until it ends.
 	"""
 	workspaceImportStatus(id: ID!): WorkspaceImport!
+	workspaceVersionUpdate(workspaceVersionId: ID!): WorkspaceVersionUpdate!
 }
 
 type Tag implements Node {
@@ -4591,36 +4470,6 @@ input UpdateCompetitionInput {
 	rules: String
 	visibility: ActivityVisibility
 	tags: [String!]
-	"""
-	Enables jury system on competition
-	"""
-	requiresApproval: Boolean
-	"""
-	Enables no-code system on competition. Requires jury system to work.
-	"""
-	noCode: Boolean
-	"""
-	Use average jury score instead of automated use-case metric. Requires jury system to work.
-	"""
-	useJuryScore: Boolean
-	"""
-	Show automated use-case metric.
-	"""
-	showMetric: Boolean
-	"""
-	Only allow the competition host, the reviewer and the submission author to see the approval
-	score.
-	"""
-	privateApprovals: Boolean
-	"""
-	Message shown to participants before they submit a solution.
-	"""
-	submissionPreamble: String
-	"""
-	Submissions to this stage are rejected from this time on.
-	"""
-	submissionDeadline: DateTime
-	scoringCriteria: [UpdateCompetitionScoringCriterionInput!]
 	timeline: UpdateTimelineInput
 	rewards: [RewardInput!]
 	about: String
@@ -4632,55 +4481,43 @@ input UpdateCompetitionInput {
 	descriptions.
 	"""
 	useLegacyDescription: Boolean
-	"""
-	Published workspace versions participants clone to get started.
-	Replaces the full set; omit to leave unchanged.
-	"""
-	templateWorkspaceVersionIds: [ID!]
 }
 
 input UpdateCompetitionMemberInput {
 	asEntityId: ID
 }
 
-input UpdateCompetitionScoringCriterionInput {
-	id: ID
-	title: String!
-	description: String
-	weight: Float!
-}
-
-input UpdateCompetitionStageInput {
+input UpdateCompetitionSubmissionSettingsInput {
 	"""
-	Enables jury system on competition
+	No submission can be created or submitted after the deadline.
 	"""
-	requiresApproval: Boolean
+	submissionDeadline: DateTime
 	"""
-	Enables no-code system on competition. Requires jury system to work.
-	"""
-	noCode: Boolean
-	"""
-	Use average jury score instead of automated use-case metric. Requires jury system to work.
-	"""
-	useJuryScore: Boolean
-	"""
-	Show automated use-case metric.
-	"""
-	showMetric: Boolean
-	"""
-	Only allow the competition host, the reviewer and the submission author to see the approval
-	score.
-	"""
-	privateApprovals: Boolean
-	"""
-	Message shown to participants before they submit a solution.
+	Markdown shown to competitors before they submit.
 	"""
 	submissionPreamble: String
 	"""
-	Submissions to this stage are rejected from this time on.
+	How many submissions a competitor can submit over any day.
 	"""
-	submissionDeadline: DateTime
-	scoringCriteria: [UpdateCompetitionScoringCriterionInput!]
+	maxSubmissionsPerDay: Int
+	"""
+	The notebook accepting or rejecting submissions.
+	"""
+	verifier: CompetitionEvaluatorInput
+	"""
+	The notebook measuring the metrics of verified submissions. Changing it
+	profiles every verified submission again.
+	"""
+	profiler: CompetitionEvaluatorInput
+	"""
+	Replaces the artifacts, in order. Artifacts are matched by name: a
+	removed artifact is deleted along with the files submitted for it.
+	"""
+	artifacts: [CompetitionArtifactInput!]
+	"""
+	Replaces the metrics, in order. Metrics are matched by name.
+	"""
+	metrics: [CompetitionMetricInput!]
 }
 
 input UpdateCompetitionTeamRequestInput {
@@ -4763,12 +4600,6 @@ input UpdateOrganizationInput {
 	inQuantumJob: Boolean
 }
 
-input UpdateSubmissionInput {
-	pyprojectToml: String!
-	readme: String
-	compression: ProjectVersionCompressor
-}
-
 input UpdateTimelineInput {
 	startDate: NaiveDate
 	endDate: NaiveDate
@@ -4780,12 +4611,6 @@ input UpdateTimelineInput {
 input UpdateTopicInput {
 	title: String
 	description: String
-}
-
-input UpdateUseCaseInput {
-	pyprojectToml: String!
-	readme: String
-	compression: ProjectVersionCompressor
 }
 
 input UpdateUserInput {
@@ -4804,6 +4629,8 @@ input UpdateUserInput {
 	email: String
 	jobTitle: String
 	organization: String
+	role: Role
+	experienceLevel: ExperienceLevel
 }
 
 input UpdateWorkspaceInput {
@@ -4833,10 +4660,6 @@ input UpdateWorkspaceVersionInput {
 
 scalar Upload
 
-input UploadNoCodeSubmissionInput {
-	files: [Upload!]!
-}
-
 type UploadProviderModelPayload {
 	providerModelUploadId: UUID!
 	uploadUrl: Url!
@@ -4846,17 +4669,6 @@ type UploadProviderModelPayload {
 URL is a String implementing the [URL Standard](http://url.spec.whatwg.org/)
 """
 scalar Url
-
-type UseCase implements Project & Node {
-	id: ID!
-	viewerCan(action: Action!, asEntity: UsernameOrID): Boolean!
-	latest: ProjectVersion
-	version(version: Semver): ProjectVersion
-	versions(after: String, before: String, first: Int, last: Int): ProjectVersionConnection!
-	stage: CompetitionStage!
-	competition: Competition!
-	name: String!
-}
 
 type User implements Entity & Node {
 	username: String!
@@ -4879,6 +4691,8 @@ type User implements Entity & Node {
 	emailVerified: Boolean!
 	jobTitle: String
 	organization: String
+	role: Role
+	experienceLevel: ExperienceLevel
 	image: Url
 	imageThumbnail: Url
 	"""
@@ -4886,7 +4700,6 @@ type User implements Entity & Node {
 	"""
 	can(action: Action!, on: ID, actingAs: UsernameOrID): Boolean!
 	organizations(after: String, before: String, first: Int, last: Int, search: String): UserOrganizationConnection!
-	submissions(after: String, before: String, first: Int, last: Int, competitionId: ID, allStages: Boolean): SubmissionConnection!
 	topics(after: String, before: String, first: Int, last: Int, order: VotableOrder): TopicConnection!
 	comments(after: String, before: String, first: Int, last: Int, order: VotableOrder): CommentConnection!
 	viewerCan(action: Action!, asEntity: UsernameOrID): Boolean!
@@ -4894,11 +4707,8 @@ type User implements Entity & Node {
 	entities(permission: Permission, search: String, after: String, before: String, first: Int, last: Int): UserEntitiesConnection!
 	notifications: UserNotifications!
 	subjectSubscriptions(kinds: [SubjectKind!], after: String, before: String, first: Int, last: Int): SubjectSubscriptionConnection!
-	projectVersionApprovals(projectVersionId: UUID, after: String, before: String, first: Int, last: Int): ProjectVersionApprovalConnection!
 	karma: Int!
 	jobBoardProfileLink: Url
-	rank: Int!
-	points: Int!
 	activities(after: String, before: String, first: Int, last: Int, kinds: [EntityActivitiesConnectionKind!]): ActivityConnection!
 	isBanned: Boolean!
 	competitions(after: String, before: String, first: Int, last: Int, filters: CompetitionQueryFilters): CompetitionConnection!
@@ -5086,10 +4896,10 @@ type Workspace implements Votable & ForumOwner & Node & Taggable {
 	voters(after: String, before: String, first: Int, last: Int): VotersConnection!
 	tags(after: String, before: String, first: Int, last: Int): TaggableConnection!
 	"""
-	The competition (track) this workspace derives from, if any: the track
-	of its most recently created track-linked version.
+	Whether a version of this workspace was cloned from another, private
+	workspace, in which case this workspace cannot be made public.
 	"""
-	fromCompetition: Competition
+	clonedFromPrivate: Boolean!
 	"""
 	The notebook opened by default, as a path in the workspace. Auto-detected
 	for dataset and legacy workspaces; versioned workspaces set it per version.
@@ -5111,11 +4921,6 @@ type Workspace implements Votable & ForumOwner & Node & Taggable {
 	The version with the highest number.
 	"""
 	latestVersion: WorkspaceVersion
-	"""
-	Submissions (across any competition/stage) that link a version of this
-	workspace, filtered to submissions the viewer is allowed to read.
-	"""
-	submissions(after: String, before: String, first: Int, last: Int): SubmissionConnection!
 }
 
 type WorkspaceConnection {
@@ -5317,30 +5122,22 @@ type WorkspaceUnknownEntry implements WorkspaceEntry {
 }
 
 type WorkspaceVersion implements Node {
+	bibtex: String
 	version: Semver!
 	latest: Boolean!
 	createdAt: DateTime!
 	publishedAt: DateTime
+	gitCommitOid: String
 	id: ID!
 	viewerCan(action: Action!, asEntity: UsernameOrID): Boolean!
 	workspace: Workspace!
 	entity: Entity!
 	"""
-	Submissions (visible to the viewer) that link this workspace version.
-	"""
-	submissions(after: String, before: String, first: Int, last: Int): SubmissionConnection!
-	"""
-	The version this one was cloned/restored from, if any. Null when the
-	version wasn't cloned, the source version has been deleted, or the
-	viewer cannot read the source.
+	The version this one was cloned/restored from, if any; once that is
+	deleted, the version it was cloned from in turn. Null when the version
+	wasn't cloned, no source remains, or the viewer cannot read the source.
 	"""
 	clonedFrom: WorkspaceVersion
-	"""
-	The competition (track) whose template this version derives from, if
-	any. Null when the version has no track provenance or the track has
-	been deleted.
-	"""
-	fromCompetition: Competition
 	"""
 	Only draft (unpublished) versions are editable; the editor runner edits
 	the version's own storage.
@@ -5368,6 +5165,7 @@ type WorkspaceVersion implements Node {
 	`lib.py` from this version's files, else the overview notebook.
 	"""
 	libNotebook: String
+	doi: DOI
 }
 
 type WorkspaceVersionConnection {
@@ -5414,6 +5212,16 @@ input WorkspaceVersionQueryFilters {
 	published: Boolean = null
 	order: WorkspaceVersionConnectionOrder! = CREATED_AT
 	sortDirection: WorkspaceVersionConnectionSortDirection! = DESCENDING
+}
+
+enum WorkspaceVersionStatus {
+	IDLE
+	GENERATING_DOI
+}
+
+type WorkspaceVersionUpdate {
+	status: WorkspaceVersionStatus!
+	workspaceVersion: WorkspaceVersion!
 }
 
 """
