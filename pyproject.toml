@@ -67,4 +67,5 @@ dev = [
   "pytest>=8.3.5",
   "pytest-asyncio>=0.24.0",
   "marimo>=0.23",
+  "graphql-core>=3.2",
 ]

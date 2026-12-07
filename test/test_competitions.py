@@ -912,3 +912,23 @@ def test_math_is_finite_guard():
     # `float` metrics must be finite: infinities are refused like NaN.
     with pytest.raises(SystemExit, match="finite"):
         harness._metric_value(Metric("x", "float"), math.inf)
+
+
+def test_documents_match_the_schema():
+    graphql = pytest.importorskip("graphql")
+    from aqora.competitions import _submit
+
+    schema = graphql.build_schema((REPO / "schema.graphql").read_text())
+    documents = [
+        harness.REPORT_EVALUATION_MUTATION,
+        _submit.COMPETITION_QUERY,
+        _submit.SUBMISSION_QUERY,
+        _submit.CREATE_SUBMISSION_MUTATION,
+        _submit.CREATE_SUBMISSION_ARTIFACT_MUTATION,
+        _submit.UPLOAD_SUBMISSION_ARTIFACT_PART_MUTATION,
+        _submit.COMPLETE_SUBMISSION_ARTIFACT_MUTATION,
+        _submit.SUBMIT_SUBMISSION_MUTATION,
+        _submit.DELETE_SUBMISSION_MUTATION,
+    ]
+    for document in documents:
+        assert graphql.validate(schema, graphql.parse(document)) == []
