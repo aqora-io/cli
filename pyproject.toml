@@ -66,4 +66,5 @@ dev = [
   "pyarrow-stubs>=17.19",
   "pytest>=8.3.5",
   "pytest-asyncio>=0.24.0",
+  "marimo>=0.23",
 ]

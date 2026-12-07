@@ -1,0 +1,914 @@
+"""`aqora.competitions`: artifacts, the evaluator contract and the evaluation harness.
+
+The platform is played by a local `http.server` serving artifact files and
+answering the `reportEvaluation` mutation.
+"""
+
+from __future__ import annotations
+
+import http.server
+import json
+import math
+import os
+import subprocess
+import sys
+import textwrap
+import threading
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import pytest
+
+from aqora.competitions import Artifact, EvaluationResult, Rejected
+from aqora.competitions import evaluate as harness
+from aqora.competitions.evaluate import Metric
+
+REPO = Path(__file__).resolve().parent.parent
+
+# --- A fake platform ---------------------------------------------------------
+
+
+class FakePlatform:
+    def __init__(self) -> None:
+        self.files: Dict[str, bytes] = {}
+        self.requests: List[Dict[str, Any]] = []
+        # Responses to the next GraphQL requests: (HTTP status, JSON body).
+        self.responses: List[tuple] = []
+        platform = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args: Any) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                body = platform.files.get(self.path.split("?", 1)[0])
+                if body is None:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", 0))
+                request = json.loads(self.rfile.read(length))
+                platform.requests.append({"path": self.path, "body": request})
+                if platform.responses:
+                    status, body = platform.responses.pop(0)
+                else:
+                    status, body = 200, {"data": {"reportEvaluation": "PASSED"}}
+                payload = json.dumps(body).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+    def variables(self, index: int = -1) -> Dict[str, Any]:
+        return self.requests[index]["body"]["variables"]
+
+
+@pytest.fixture
+def platform():
+    server = FakePlatform()
+    yield server
+    server.close()
+
+
+@pytest.fixture(autouse=True)
+def no_retry_delay(monkeypatch):
+    monkeypatch.setattr(harness, "RETRY_DELAYS", (0.0, 0.0, 0.0))
+
+
+def environ(platform: FakePlatform, **overrides: str) -> Dict[str, str]:
+    env = {
+        "AQORA_URL": platform.url,
+        "AQORA_EVALUATION_ID": "RXZhbHVhdGlvbjox",
+        "AQORA_EVALUATION_TOKEN": "secret-token",
+        "AQORA_EVALUATION_KIND": "verifier",
+        "AQORA_SUBMISSION_ID": "U3VibWlzc2lvbjox",
+        "AQORA_COMPETITION_ID": "Q29tcGV0aXRpb246MQ==",
+        "AQORA_SUBMISSION_ARTIFACTS": json.dumps(
+            {
+                "circuit": {
+                    "url": f"{platform.url}/files/circuit.qasm?X-Amz-Signature=abc",
+                    "content_type": "text/plain",
+                    "size": 13,
+                }
+            }
+        ),
+        "AQORA_COMPETITION_METRICS": json.dumps(
+            [{"name": "fidelity", "kind": "float"}, {"name": "depth", "kind": "integer"}]
+        ),
+    }
+    env.update(overrides)
+    return env
+
+
+def write(tmp_path: Path, source: str, name: str = "evaluator.py") -> Path:
+    path = tmp_path / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(textwrap.dedent(source))
+    return path
+
+
+def module_of(tmp_path: Path, source: str, name: str = "evaluator.py"):
+    return harness.load_notebook(write(tmp_path, source, name))
+
+
+PLAIN_EVALUATOR = """
+    from dataclasses import dataclass
+    from aqora.competitions import Artifact, Rejected
+
+    @dataclass
+    class Input:
+        circuit: Artifact
+
+    @dataclass
+    class Metrics:
+        fidelity: float
+        depth: int
+
+    def verify(input: Input):
+        text = input.circuit.read_text()
+        if "OPENQASM" not in text:
+            raise Rejected("Not a QASM circuit")
+        return "Looks good"
+
+    def profile(input: Input) -> Metrics:
+        return Metrics(fidelity=0.5, depth=len(input.circuit.read_bytes()))
+"""
+
+MARIMO_EVALUATOR = """
+    # /// script
+    # requires-python = ">=3.10"
+    # dependencies = ["aqora>=0.40", "marimo>=0.23"]
+    # ///
+    import marimo
+    app = marimo.App()
+
+    with app.setup:
+        from dataclasses import dataclass
+        from aqora.competitions import Artifact, Rejected
+
+    @app.class_definition
+    @dataclass
+    class Input:
+        circuit: Artifact
+        \"\"\"The submitted circuit.\"\"\"
+
+    @app.class_definition
+    @dataclass
+    class Metrics:
+        fidelity: float
+        depth: int
+
+    @app.function
+    def verify(input: Input) -> str | None:
+        if "OPENQASM" not in input.circuit.read_text():
+            raise Rejected("Not a QASM circuit")
+        return None
+
+    @app.function
+    def profile(input: Input) -> Metrics:
+        return Metrics(fidelity=0.875, depth=depth_of(input.circuit.read_text()))
+
+    @app.function
+    def depth_of(text: str) -> int:
+        return text.count(";")
+
+    @app.cell
+    def _():
+        raise RuntimeError("cells must not run in an evaluation")
+
+    if __name__ == "__main__":
+        app.run()
+"""
+
+# --- Artifact ----------------------------------------------------------------
+
+
+def test_rejected_message():
+    assert str(Rejected("too deep")) == "too deep"
+    assert Rejected("too deep").reason == "too deep"
+
+
+def test_artifact_from_path(tmp_path):
+    file = tmp_path / "circuit.qasm"
+    file.write_bytes(b"OPENQASM 3;\n")
+    artifact = Artifact.from_path(file)
+    assert artifact.name == "circuit.qasm"
+    assert artifact.size == 12
+    assert artifact.path == file
+    assert artifact.read_bytes() == b"OPENQASM 3;\n"
+    assert artifact.read_text() == "OPENQASM 3;\n"
+    with artifact.open() as stream:
+        assert stream.read(8) == b"OPENQASM"
+    renamed = Artifact.from_path(file, name="circuit", content_type="text/x-qasm")
+    assert (renamed.name, renamed.content_type) == ("circuit", "text/x-qasm")
+
+
+def test_artifact_from_url_downloads_once(platform, tmp_path):
+    platform.files["/files/data"] = b'{"a": 1}'
+    artifact = Artifact.from_url(
+        "data", f"{platform.url}/files/data?sig=1", content_type="application/json", size=8
+    )
+    assert artifact.read_text() == '{"a": 1}'
+    with artifact.open() as stream:
+        assert stream.read() == b'{"a": 1}'
+    path = artifact.path
+    assert path.suffix == ".json"
+    assert path.read_bytes() == b'{"a": 1}'
+    del platform.files["/files/data"]
+    # Downloaded once: later reads use the local copy.
+    assert artifact.path == path
+    assert artifact.read_bytes() == b'{"a": 1}'
+    assert "sig" not in repr(artifact)
+
+
+def test_artifact_keeps_its_name_suffix(platform):
+    platform.files["/files/c"] = b"OPENQASM 3;"
+    artifact = Artifact.from_url("circuit.qasm", f"{platform.url}/files/c")
+    assert artifact.path.name == "circuit.qasm"
+
+
+def test_artifact_needs_one_source():
+    with pytest.raises(ValueError):
+        Artifact("x")
+    with pytest.raises(ValueError):
+        Artifact("x", url="http://a", path="b")
+
+
+# --- Environment -------------------------------------------------------------
+
+
+def test_read_context(platform):
+    context = harness.read_context(environ(platform))
+    assert context.kind == "verifier"
+    assert context.graphql_url == f"{platform.url}/graphql"
+    assert list(context.artifacts) == ["circuit"]
+    assert context.artifacts["circuit"].content_type == "text/plain"
+    assert context.artifacts["circuit"].size == 13
+    assert context.metrics == [Metric("fidelity", "float"), Metric("depth", "integer")]
+    assert not context.allow_insecure_host
+
+
+def test_read_context_accepts_bare_urls(platform):
+    env = environ(platform, AQORA_SUBMISSION_ARTIFACTS=json.dumps({"c.qasm": "http://x/c"}))
+    artifact = harness.read_context(env).artifacts["c.qasm"]
+    assert artifact.url == "http://x/c"
+    assert artifact.size is None
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "AQORA_URL",
+        "AQORA_EVALUATION_ID",
+        "AQORA_EVALUATION_TOKEN",
+        "AQORA_EVALUATION_KIND",
+        "AQORA_SUBMISSION_ARTIFACTS",
+        "AQORA_COMPETITION_METRICS",
+    ],
+)
+def test_read_context_requires(platform, name):
+    env = environ(platform)
+    del env[name]
+    with pytest.raises(SystemExit, match=name):
+        harness.read_context(env)
+
+
+def test_read_context_rejects_bad_values(platform):
+    with pytest.raises(SystemExit, match="unknown evaluation kind"):
+        harness.read_context(environ(platform, AQORA_EVALUATION_KIND="scorer"))
+    with pytest.raises(SystemExit, match="not JSON"):
+        harness.read_context(environ(platform, AQORA_COMPETITION_METRICS="["))
+    with pytest.raises(SystemExit, match="bad metric"):
+        harness.read_context(
+            environ(platform, AQORA_COMPETITION_METRICS='[{"name": "x", "kind": "complex"}]')
+        )
+
+
+# --- Contract ----------------------------------------------------------------
+
+METRICS = [Metric("fidelity", "float"), Metric("depth", "integer")]
+
+
+def check(module, kind="verifier", artifacts=("circuit",), metrics=METRICS):
+    return harness.check_contract(module, kind=kind, artifacts=list(artifacts), metrics=metrics)
+
+
+def drift(tmp_path, source, **kwargs) -> str:
+    module = module_of(tmp_path, source)
+    with pytest.raises(SystemExit) as error:
+        check(module, **kwargs)
+    message = str(error.value.code)
+    assert message.startswith("The evaluator is out of date with the competition: ")
+    return message.split(": ", 1)[1]
+
+
+def test_contract_accepts_the_plain_evaluator(tmp_path):
+    evaluator = check(module_of(tmp_path, PLAIN_EVALUATOR))
+    assert evaluator.input_cls.__name__ == "Input"
+    assert evaluator.verify is not None and evaluator.profile is not None
+
+
+def test_contract_accepts_string_annotations(tmp_path):
+    source = "from __future__ import annotations\n" + textwrap.dedent(PLAIN_EVALUATOR)
+    check(module_of(tmp_path, source))
+
+
+def test_contract_accepts_unresolvable_string_annotations(tmp_path):
+    source = """
+        from __future__ import annotations
+        from dataclasses import dataclass
+        import typing
+        if typing.TYPE_CHECKING:
+            from aqora.competitions import Artifact
+
+        @dataclass
+        class Input:
+            circuit: Artifact
+    """
+    check(module_of(tmp_path, source), metrics=[])
+
+
+def test_contract_missing_input_field(tmp_path):
+    message = drift(tmp_path, PLAIN_EVALUATOR, artifacts=("circuit", "layout"))
+    assert message == "Input has no field `layout`"
+
+
+def test_contract_extra_input_field(tmp_path):
+    message = drift(tmp_path, PLAIN_EVALUATOR, artifacts=())
+    assert message == "Input has the field `circuit`, which is not an artifact of the competition"
+
+
+def test_contract_input_field_type(tmp_path):
+    source = PLAIN_EVALUATOR.replace("circuit: Artifact", "circuit: str")
+    assert drift(tmp_path, source) == "Input.circuit must be annotated `Artifact`, not `str`"
+
+
+def test_contract_needs_input(tmp_path):
+    source = """
+        def verify():
+            return None
+    """
+    message = drift(tmp_path, source, metrics=[])
+    assert message == (
+        "the notebook defines no `Input` dataclass, but the competition has the artifacts `circuit`"
+    )
+
+
+def test_contract_input_must_be_a_dataclass(tmp_path):
+    source = """
+        class Input:
+            circuit: object
+    """
+    assert drift(tmp_path, source, metrics=[]) == "`Input` must be a dataclass"
+
+
+def test_contract_missing_metric(tmp_path):
+    message = drift(tmp_path, PLAIN_EVALUATOR, metrics=METRICS + [Metric("qubits", "integer")])
+    assert message == "Metrics has no field `qubits`"
+
+
+def test_contract_extra_metrics(tmp_path):
+    message = drift(tmp_path, PLAIN_EVALUATOR, metrics=[])
+    assert message == (
+        "Metrics has the fields `fidelity`, `depth`, which are not a metric of the competition"
+    )
+
+
+def test_contract_metric_type(tmp_path):
+    message = drift(tmp_path, PLAIN_EVALUATOR, metrics=[METRICS[0], Metric("depth", "float")])
+    assert message == "Metrics.depth must be annotated `float`, not `int`"
+
+
+def test_contract_metric_optional_is_refused(tmp_path):
+    source = PLAIN_EVALUATOR.replace("fidelity: float", "fidelity: Optional[float]").replace(
+        "from dataclasses import dataclass", "from dataclasses import dataclass\n    from typing import Optional"
+    )
+    message = drift(tmp_path, source)
+    assert message.startswith("Metrics.fidelity must be annotated `float`, not `Optional[float]")
+
+
+def test_contract_bool_is_not_int(tmp_path):
+    message = drift(tmp_path, PLAIN_EVALUATOR, metrics=[METRICS[0], Metric("depth", "boolean")])
+    assert message == "Metrics.depth must be annotated `bool`, not `int`"
+
+
+def test_contract_needs_profile_for_metrics(tmp_path):
+    source = PLAIN_EVALUATOR.split("def profile")[0]
+    message = drift(tmp_path, source)
+    assert message == (
+        "the notebook defines no `profile` function, but the competition has the metrics "
+        "`fidelity`, `depth`"
+    )
+
+
+def test_contract_profiler_needs_profile(tmp_path):
+    source = """
+        from dataclasses import dataclass
+        from aqora.competitions import Artifact
+
+        @dataclass
+        class Input:
+            circuit: Artifact
+    """
+    message = drift(tmp_path, source, kind="profiler", metrics=[])
+    assert message == "the notebook defines no `profile` function to measure the metrics"
+
+
+def test_contract_verify_is_optional(tmp_path):
+    source = PLAIN_EVALUATOR.replace("def verify(", "def _verify(")
+    assert check(module_of(tmp_path, source)).verify is None
+
+
+# --- Evaluation outcomes -----------------------------------------------------
+
+
+def run_functions(tmp_path, platform, source, *, kind="verifier", body=b"OPENQASM 3;\nh q;\n", metrics=METRICS):
+    platform.files["/files/circuit.qasm"] = body
+    artifacts = {"circuit": Artifact.from_url("circuit", f"{platform.url}/files/circuit.qasm")}
+    evaluator = check(module_of(tmp_path, source), kind=kind, metrics=metrics)
+    return harness.evaluate(evaluator, kind=kind, artifacts=artifacts, metrics=metrics)
+
+
+def test_outcome_passed(tmp_path, platform):
+    outcome = run_functions(tmp_path, platform, PLAIN_EVALUATOR)
+    assert outcome == harness.Outcome(
+        accepted=True, message="Looks good", metrics={"fidelity": 0.5, "depth": 17}
+    )
+
+
+def test_outcome_rejected(tmp_path, platform):
+    outcome = run_functions(tmp_path, platform, PLAIN_EVALUATOR, body=b"garbage")
+    assert outcome == harness.Outcome(accepted=False, message="Not a QASM circuit")
+
+
+def test_outcome_rejected_from_profile(tmp_path, platform):
+    source = PLAIN_EVALUATOR.replace(
+        "return Metrics(", "raise Rejected('too deep')\n        return Metrics("
+    )
+    outcome = run_functions(tmp_path, platform, source)
+    assert outcome == harness.Outcome(accepted=False, message="too deep")
+
+
+def test_outcome_profiler_skips_verify(tmp_path, platform):
+    outcome = run_functions(tmp_path, platform, PLAIN_EVALUATOR, kind="profiler", body=b"garbage")
+    assert outcome.accepted and outcome.metrics == {"fidelity": 0.5, "depth": 7}
+    assert outcome.message is None
+
+
+def test_outcome_without_metrics_does_not_profile(tmp_path, platform):
+    source = """
+        from dataclasses import dataclass
+        from aqora.competitions import Artifact
+
+        @dataclass
+        class Input:
+            circuit: Artifact
+
+        def verify(input):
+            return None
+
+        def profile(input):
+            raise AssertionError("not called")
+    """
+    outcome = run_functions(tmp_path, platform, source, metrics=[])
+    assert outcome == harness.Outcome(accepted=True)
+
+
+def test_outcome_exception(tmp_path, platform, capsys):
+    source = PLAIN_EVALUATOR.replace(
+        "text = input.circuit.read_text()", "text = input.circuit.read_text()\n        1 / 0"
+    )
+    with pytest.raises(SystemExit) as error:
+        run_functions(tmp_path, platform, source)
+    assert error.value.code == (
+        "verify raised ZeroDivisionError: division by zero (evaluator.py, line 16)"
+    )
+    assert "Traceback" in capsys.readouterr().err
+
+
+def test_outcome_functions_without_input(tmp_path, platform):
+    source = """
+        def verify():
+            return "fine"
+    """
+    evaluator = check(module_of(tmp_path, source), artifacts=(), metrics=[])
+    outcome = harness.evaluate(evaluator, kind="verifier", artifacts={}, metrics=[])
+    assert outcome == harness.Outcome(accepted=True, message="fine")
+
+
+@pytest.mark.parametrize(
+    "returned, expected",
+    [
+        ("Metrics(fidelity=math.nan, depth=1)", "expected a finite number, got nan"),
+        ("Metrics(fidelity='high', depth=1)", "expected a number, got 'high'"),
+        ("Metrics(fidelity=1.0, depth=True)", "expected an integer, got True"),
+        ("Metrics(fidelity=1.0, depth=2.0)", "expected an integer, got 2.0"),
+    ],
+)
+def test_outcome_bad_metrics(tmp_path, platform, returned, expected):
+    source = PLAIN_EVALUATOR.replace(
+        "return Metrics(fidelity=0.5, depth=len(input.circuit.read_bytes()))",
+        f"import math\n        return {returned}",
+    )
+    with pytest.raises(SystemExit) as error:
+        run_functions(tmp_path, platform, source)
+    assert str(error.value.code).startswith("profile returned an invalid value for the metric `")
+    assert str(error.value.code).endswith(expected)
+
+
+def test_outcome_int_metric_for_float_is_converted(tmp_path, platform):
+    source = PLAIN_EVALUATOR.replace("fidelity=0.5", "fidelity=1")
+    outcome = run_functions(tmp_path, platform, source)
+    assert outcome.metrics["fidelity"] == 1.0
+    assert isinstance(outcome.metrics["fidelity"], float)
+
+
+def test_outcome_profile_must_return_metrics(tmp_path, platform):
+    source = PLAIN_EVALUATOR.replace(
+        "return Metrics(fidelity=0.5, depth=len(input.circuit.read_bytes()))",
+        "return {'fidelity': 0.5, 'depth': 1}",
+    )
+    with pytest.raises(SystemExit, match="profile must return a `Metrics` instance, not dict"):
+        run_functions(tmp_path, platform, source)
+
+
+def test_outcome_verify_must_return_a_message(tmp_path, platform):
+    source = PLAIN_EVALUATOR.replace('return "Looks good"', "return True")
+    with pytest.raises(SystemExit, match="verify must return None or a message"):
+        run_functions(tmp_path, platform, source)
+
+
+def test_outcome_messages_are_truncated(tmp_path, platform):
+    source = PLAIN_EVALUATOR.replace('return "Looks good"', 'return "x" * 20000')
+    outcome = run_functions(tmp_path, platform, source)
+    assert len(outcome.message) == harness.MAX_MESSAGE_LENGTH
+
+
+def test_import_failure_is_reported(tmp_path):
+    path = write(tmp_path, "import json\nraise ValueError('broken setup')\n")
+    with pytest.raises(SystemExit) as error:
+        harness.load_notebook(path)
+    assert error.value.code == (
+        "Importing the evaluator notebook failed: ValueError: broken setup (evaluator.py, line 2)"
+    )
+
+
+def test_syntax_error_is_reported(tmp_path):
+    path = write(tmp_path, "x = 1\ndef broken(:\n")
+    with pytest.raises(SystemExit) as error:
+        harness.load_notebook(path)
+    assert error.value.code == (
+        "Importing the evaluator notebook failed: SyntaxError: invalid syntax (evaluator.py, line 2)"
+    )
+
+
+def test_missing_notebook(tmp_path):
+    with pytest.raises(SystemExit, match="does not exist"):
+        harness.load_notebook(tmp_path / "nope.py")
+
+
+def test_notebook_directory_is_importable(tmp_path):
+    (tmp_path / "helpers.py").write_text("ANSWER = 42\n")
+    module = module_of(tmp_path, "from helpers import ANSWER\n")
+    assert module.ANSWER == 42
+
+
+# --- Report ------------------------------------------------------------------
+
+
+def test_report_payload(platform):
+    context = harness.read_context(environ(platform))
+    outcome = harness.Outcome(accepted=True, message="ok", metrics={"fidelity": 0.5, "depth": 3})
+    assert harness.report(context, outcome) == "PASSED"
+    (request,) = platform.requests
+    assert request["path"] == "/graphql"
+    body = request["body"]
+    assert "reportEvaluation(" in body["query"]
+    assert body["variables"] == {
+        "id": "RXZhbHVhdGlvbjox",
+        "token": "secret-token",
+        "accepted": True,
+        "message": "ok",
+        "metrics": {"fidelity": 0.5, "depth": 3},
+    }
+
+
+def test_report_rejection_sends_no_metrics(platform):
+    platform.responses.append((200, {"data": {"reportEvaluation": "REJECTED"}}))
+    context = harness.read_context(environ(platform))
+    outcome = harness.Outcome(accepted=False, message="nope", metrics={"depth": 1})
+    assert harness.report(context, outcome) == "REJECTED"
+    assert platform.variables()["metrics"] is None
+    assert platform.variables()["accepted"] is False
+
+
+def test_report_retries_transient_failures(platform):
+    platform.responses += [(503, {}), (502, {})]
+    context = harness.read_context(environ(platform))
+    assert harness.report(context, harness.Outcome(accepted=True)) == "PASSED"
+    assert len(platform.requests) == 3
+
+
+def test_report_gives_up(platform):
+    platform.responses += [(500, {})] * 4
+    context = harness.read_context(environ(platform))
+    with pytest.raises(SystemExit, match="Reporting the evaluation failed: HTTP 500"):
+        harness.report(context, harness.Outcome(accepted=True))
+    assert len(platform.requests) == 4
+
+
+def test_report_graphql_errors(platform):
+    platform.responses.append(
+        (
+            200,
+            {
+                "data": None,
+                "errors": [
+                    {
+                        "message": "Invalid metrics: missing `depth`",
+                        "extensions": {"code": "INVALID_METRICS"},
+                    }
+                ],
+            },
+        )
+    )
+    context = harness.read_context(environ(platform))
+    with pytest.raises(SystemExit) as error:
+        harness.report(context, harness.Outcome(accepted=True, metrics={}))
+    assert error.value.code == (
+        "Reporting the evaluation failed: Invalid metrics: missing `depth` (INVALID_METRICS)"
+    )
+
+
+def test_report_retry_already_taken(platform):
+    platform.responses += [
+        (503, {}),
+        (200, {"errors": [{"message": "not running", "extensions": {"code": "EVALUATION_NOT_RUNNING"}}]}),
+    ]
+    context = harness.read_context(environ(platform))
+    assert harness.report(context, harness.Outcome(accepted=True)) == "UNKNOWN"
+
+
+def test_report_refuses_insecure_hosts(platform, monkeypatch):
+    monkeypatch.setattr(harness, "_is_secure", lambda url: False)
+    context = harness.read_context(environ(platform))
+    with pytest.raises(SystemExit, match="insecure host"):
+        harness.report(context, harness.Outcome(accepted=True))
+    assert not platform.requests
+    context = harness.read_context(environ(platform, AQORA_ALLOW_INSECURE_HOST="true"))
+    assert harness.report(context, harness.Outcome(accepted=True)) == "PASSED"
+
+
+def test_is_secure():
+    assert harness._is_secure("https://aqora.io/graphql")
+    assert harness._is_secure("http://127.0.0.1:3000/graphql")
+    assert harness._is_secure("http://localhost:3000/graphql")
+    assert not harness._is_secure("http://10.0.0.1/graphql")
+
+
+# --- End to end --------------------------------------------------------------
+
+
+def run_module(notebook: Path, env: Dict[str, str], cwd: Path) -> subprocess.CompletedProcess:
+    full_env = {k: v for k, v in os.environ.items() if not k.startswith("AQORA_")}
+    full_env.update(env)
+    full_env["PYTHONPATH"] = os.pathsep.join(
+        [str(REPO / "python"), full_env.get("PYTHONPATH", "")]
+    )
+    return subprocess.run(
+        [sys.executable, "-m", "aqora.competitions.evaluate", str(notebook)],
+        cwd=cwd,
+        env=full_env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+
+def test_end_to_end_plain(tmp_path, platform):
+    platform.files["/files/circuit.qasm"] = b"OPENQASM 3;\nh q;\n"
+    notebook = write(tmp_path, PLAIN_EVALUATOR)
+    result = run_module(notebook, environ(platform), tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert platform.variables() == {
+        "id": "RXZhbHVhdGlvbjox",
+        "token": "secret-token",
+        "accepted": True,
+        "message": "Looks good",
+        "metrics": {"fidelity": 0.5, "depth": 17},
+    }
+
+
+def test_end_to_end_failure_message(tmp_path, platform):
+    platform.files["/files/circuit.qasm"] = b"OPENQASM 3;"
+    notebook = write(tmp_path, PLAIN_EVALUATOR.replace("depth: int", "depth: str"))
+    result = run_module(notebook, environ(platform), tmp_path)
+    assert result.returncode == 1
+    assert result.stderr.strip().splitlines()[-1] == (
+        "The evaluator is out of date with the competition: "
+        "Metrics.depth must be annotated `int`, not `str`"
+    )
+    assert not platform.requests
+
+
+@pytest.fixture
+def marimo():
+    return pytest.importorskip("marimo")
+
+
+def test_marimo_contract(tmp_path, marimo):
+    module = module_of(tmp_path, MARIMO_EVALUATOR)
+    evaluator = check(module)
+    assert evaluator.verify is not None
+
+
+def test_marimo_end_to_end(tmp_path, platform, marimo):
+    platform.files["/files/circuit.qasm"] = b"OPENQASM 3;\nqubit q;\nh q;\n"
+    notebook = write(tmp_path, MARIMO_EVALUATOR, "notebooks/evaluator.py")
+    result = run_module(notebook, environ(platform), tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert platform.variables()["accepted"] is True
+    assert platform.variables()["metrics"] == {"fidelity": 0.875, "depth": 3}
+
+
+def test_marimo_rejection(tmp_path, platform, marimo):
+    platform.files["/files/circuit.qasm"] = b"nope"
+    notebook = write(tmp_path, MARIMO_EVALUATOR)
+    result = run_module(notebook, environ(platform), tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert platform.variables()["accepted"] is False
+    assert platform.variables()["message"] == "Not a QASM circuit"
+    assert platform.variables()["metrics"] is None
+
+
+def test_marimo_exception_points_at_the_notebook(tmp_path, platform, marimo):
+    platform.files["/files/circuit.qasm"] = b"OPENQASM 3;"
+    source = MARIMO_EVALUATOR.replace("return text.count", "return 1 / 0 + text.count")
+    notebook = write(tmp_path, source)
+    result = run_module(notebook, environ(platform), tmp_path)
+    assert result.returncode == 1
+    last = result.stderr.strip().splitlines()[-1]
+    assert last.startswith("profile raised ZeroDivisionError: division by zero (evaluator.py, line ")
+    assert not platform.requests
+
+
+# --- Submission results ------------------------------------------------------
+
+
+def test_evaluation_result_from_evaluations():
+    assert EvaluationResult.from_evaluations([]) is None
+    verified = {
+        "kind": "VERIFIER",
+        "status": "PASSED",
+        "message": "ok",
+        "metrics": {"depth": 3},
+        "latest": True,
+        "createdAt": "2026-01-01T00:00:00Z",
+    }
+    result = EvaluationResult.from_evaluations([verified])
+    assert result == EvaluationResult("PASSED", "ok", {"depth": 3}, "VERIFIER")
+    assert result.settled
+
+    reprofiling = {
+        "kind": "PROFILER",
+        "status": "RUNNING",
+        "message": None,
+        "metrics": None,
+        "latest": True,
+        "createdAt": "2026-01-02T00:00:00Z",
+    }
+    result = EvaluationResult.from_evaluations([verified, reprofiling])
+    assert result.status == "RUNNING" and not result.settled
+    assert result.metrics == {"depth": 3}
+
+    errored_retry = dict(verified, status="ERROR", latest=False, createdAt="2025-12-31T00:00:00Z")
+    result = EvaluationResult.from_evaluations([errored_retry, verified])
+    assert result.status == "PASSED"
+
+
+def test_submit_validates_artifacts_before_creating(monkeypatch, tmp_path):
+    from aqora.competitions import _submit
+
+    calls = []
+
+    def fake_send(client, query, **variables):
+        calls.append(query)
+        return {
+            "competitionBySlug": {
+                "id": "Q29tcGV0aXRpb246MQ==",
+                "slug": "c",
+                "submissionDeadline": None,
+                "artifacts": [{"name": "circuit.qasm", "contentType": "text/plain"}],
+            }
+        }
+
+    monkeypatch.setattr(_submit, "_send", fake_send)
+    with pytest.raises(ValueError, match="no artifact named `layout`"):
+        _submit.submit("c", {"layout": b"x"}, client=object())
+    with pytest.raises(_submit.SubmissionError) as error:
+        _submit.submit("c", client=object())
+    assert error.value.code == "MISSING_SUBMISSION_ARTIFACTS"
+    assert error.value.extensions["artifacts"] == ["circuit.qasm"]
+    empty = tmp_path / "empty"
+    empty.write_bytes(b"")
+    with pytest.raises(ValueError, match="is empty"):
+        _submit.submit("c", {"circuit.qasm": empty}, client=object())
+    assert all("createSubmission" not in query for query in calls)
+
+
+def test_submit_uploads_parts_and_submits(monkeypatch):
+    from aqora.competitions import _submit
+
+    monkeypatch.setattr(_submit, "PART_SIZE", 4)
+    sent = []
+    puts = []
+
+    def fake_send(client, query, **variables):
+        sent.append((query.split("(")[0].split()[-1], variables))
+        if "competitionBySlug" in query:
+            return {
+                "competitionBySlug": {
+                    "id": "C",
+                    "slug": "c",
+                    "artifacts": [{"name": "circuit.qasm", "contentType": "text/plain"}],
+                }
+            }
+        if "createSubmissionArtifact" in query:
+            return {"createSubmissionArtifact": {"id": "A"}}
+        if "createSubmission" in query:
+            return {"createSubmission": {"node": {"id": "S"}}}
+        if "uploadSubmissionArtifactPart" in query:
+            return {"uploadSubmissionArtifactPart": f"http://s3/part{variables['part']}"}
+        if "completeSubmissionArtifact" in query:
+            return {"completeSubmissionArtifact": {"id": "A"}}
+        if "submitSubmission" in query:
+            return {"submitSubmission": {"id": "S", "status": "SUBMITTED", "evaluations": []}}
+        raise AssertionError(query)
+
+    class FakeClient:
+        async def s3_put(self, url, body, content_type=None):
+            puts.append((url, body))
+            return f"etag-{url[-1]}"
+
+    monkeypatch.setattr(_submit, "_send", fake_send)
+    submission = _submit.submit("c", {"circuit.qasm": b"0123456789"}, client=FakeClient())
+    assert submission.id == "S"
+    assert submission.status == "SUBMITTED"
+    assert submission.settled
+    assert puts == [
+        ("http://s3/part0", b"0123"),
+        ("http://s3/part1", b"4567"),
+        ("http://s3/part2", b"89"),
+    ]
+    complete = [v for name, v in sent if name == "CompleteSubmissionArtifact"]
+    assert complete == [{"submissionArtifactId": "A", "eTags": ["etag-0", "etag-1", "etag-2"]}]
+    assert [v["partSize"] for name, v in sent if name == "UploadSubmissionArtifactPart"] == [4, 4, 2]
+
+
+def test_submit_deletes_the_draft_on_failure(monkeypatch):
+    from aqora.competitions import _submit
+
+    sent = []
+
+    def fake_send(client, query, **variables):
+        name = query.split("(")[0].split()[-1]
+        sent.append(name)
+        if name == "CompetitionSubmissionSpec":
+            return {"competitionBySlug": {"id": "C", "artifacts": []}}
+        if name == "CreateSubmission":
+            return {"createSubmission": {"node": {"id": "S"}}}
+        if name == "SubmitSubmission":
+            raise _submit.SubmissionError(
+                "The daily limit of 2 submissions is reached until tomorrow",
+                code="SUBMISSION_LIMIT_REACHED",
+                extensions={"code": "SUBMISSION_LIMIT_REACHED", "limit": 2},
+            )
+        return {"deleteSubmission": "S"}
+
+    monkeypatch.setattr(_submit, "_send", fake_send)
+    with pytest.raises(_submit.SubmissionError) as error:
+        _submit.submit("c", client=object())
+    assert error.value.code == "SUBMISSION_LIMIT_REACHED"
+    assert sent == ["CompetitionSubmissionSpec", "CreateSubmission", "SubmitSubmission", "DeleteSubmission"]
+
+
+def test_math_is_finite_guard():
+    # `float` metrics must be finite: infinities are refused like NaN.
+    with pytest.raises(SystemExit, match="finite"):
+        harness._metric_value(Metric("x", "float"), math.inf)

@@ -1,0 +1,443 @@
+"""Submitting to a competition from Python: `submit` and `Submission`."""
+
+from __future__ import annotations
+
+import dataclasses
+import os
+import time
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Union
+
+from ._artifact import Artifact
+
+if TYPE_CHECKING:
+    from aqora import Client
+
+__all__ = [
+    "EvaluationResult",
+    "Submission",
+    "SubmissionError",
+    "submit",
+]
+
+ArtifactSource = Union[str, "os.PathLike[str]", bytes, bytearray, memoryview, Artifact]
+
+# S3 requires every part but the last to be at least 5 MiB.
+PART_SIZE = 10 * 1024 * 1024
+
+_EVALUATION_FIELDS = """
+  id
+  kind
+  status
+  message
+  metrics
+  latest
+  attempt
+  createdAt
+  startedAt
+  finishedAt
+"""
+
+SUBMISSION_FIELDS = f"""
+fragment SubmissionFields on Submission {{
+  id
+  status
+  createdAt
+  submittedAt
+  competition {{
+    slug
+  }}
+  artifacts {{
+    name
+    contentType
+    size
+    uploaded
+  }}
+  evaluations {{
+{_EVALUATION_FIELDS}
+  }}
+}}
+"""
+
+COMPETITION_QUERY = """
+query CompetitionSubmissionSpec($slug: String!) {
+  competitionBySlug(slug: $slug) {
+    id
+    slug
+    submissionDeadline
+    artifacts {
+      name
+      contentType
+    }
+  }
+}
+"""
+
+SUBMISSION_QUERY = (
+    """
+query Submission($id: ID!) {
+  node(id: $id) {
+    __typename
+    ... on Submission {
+      ...SubmissionFields
+    }
+  }
+}
+"""
+    + SUBMISSION_FIELDS
+)
+
+CREATE_SUBMISSION_MUTATION = """
+mutation CreateSubmission($competitionId: ID!) {
+  createSubmission(competitionId: $competitionId) {
+    node {
+      id
+    }
+  }
+}
+"""
+
+CREATE_SUBMISSION_ARTIFACT_MUTATION = """
+mutation CreateSubmissionArtifact($submissionId: ID!, $name: String!, $contentType: String) {
+  createSubmissionArtifact(submissionId: $submissionId, name: $name, contentType: $contentType) {
+    id
+  }
+}
+"""
+
+UPLOAD_SUBMISSION_ARTIFACT_PART_MUTATION = """
+mutation UploadSubmissionArtifactPart($submissionArtifactId: ID!, $part: Int!, $partSize: Int!) {
+  uploadSubmissionArtifactPart(
+    submissionArtifactId: $submissionArtifactId,
+    part: $part,
+    partSize: $partSize,
+  )
+}
+"""
+
+COMPLETE_SUBMISSION_ARTIFACT_MUTATION = """
+mutation CompleteSubmissionArtifact($submissionArtifactId: ID!, $eTags: [String!]!) {
+  completeSubmissionArtifact(submissionArtifactId: $submissionArtifactId, eTags: $eTags) {
+    id
+  }
+}
+"""
+
+SUBMIT_SUBMISSION_MUTATION = (
+    """
+mutation SubmitSubmission($submissionId: ID!) {
+  submitSubmission(submissionId: $submissionId) {
+    ...SubmissionFields
+  }
+}
+"""
+    + SUBMISSION_FIELDS
+)
+
+DELETE_SUBMISSION_MUTATION = """
+mutation DeleteSubmission($submissionId: ID!) {
+  deleteSubmission(submissionId: $submissionId)
+}
+"""
+
+_PENDING = ("QUEUED", "RUNNING")
+
+
+class SubmissionError(Exception):
+    """The platform refused a submission step.
+
+    `code` is the platform's error code when it gave one, e.g.
+    `SUBMISSION_DEADLINE_PASSED`, `SUBMISSION_LIMIT_REACHED` (with
+    `extensions["resetsAt"]`) or `MISSING_SUBMISSION_ARTIFACTS` (with
+    `extensions["artifacts"]`).
+    """
+
+    def __init__(
+        self,
+        message: str,
+        code: Optional[str] = None,
+        extensions: Optional[Mapping[str, Any]] = None,
+    ) -> None:
+        super().__init__(message)
+        self.message = message
+        self.code = code
+        self.extensions: Dict[str, Any] = dict(extensions or {})
+
+
+def _send(client: "Client", query: str, **variables: Any) -> Any:
+    from aqora import ClientError
+    from aqora._provider.client import _run_sync
+
+    try:
+        return _run_sync(lambda: client.send(query, **variables))
+    except ClientError as error:
+        errors = getattr(error, "graphql_errors", None) or []
+        if errors:
+            first = errors[0]
+            extensions = first.get("extensions") or {}
+            raise SubmissionError(
+                "; ".join(str(e.get("message", "")) for e in errors) or str(error),
+                code=extensions.get("code"),
+                extensions=extensions,
+            ) from error
+        raise
+
+
+@dataclasses.dataclass(frozen=True)
+class EvaluationResult:
+    """Where the evaluation of a submission stands.
+
+    `status` is one of `QUEUED`, `RUNNING`, `PASSED`, `REJECTED` and `ERROR`;
+    `message` is what the evaluator said (e.g. why it rejected the
+    submission, or why it failed); `metrics` are the measured metrics, by
+    name, once it passed.
+    """
+
+    status: str
+    message: Optional[str] = None
+    metrics: Optional[Dict[str, Any]] = None
+    kind: Optional[str] = None
+
+    @property
+    def settled(self) -> bool:
+        return self.status not in _PENDING
+
+    @classmethod
+    def from_evaluations(cls, evaluations: List[Mapping[str, Any]]) -> Optional["EvaluationResult"]:
+        current = [e for e in evaluations if e.get("latest")] or list(evaluations)
+        if not current:
+            return None
+        current.sort(key=lambda e: str(e.get("createdAt") or ""))
+        pending = [e for e in current if e.get("status") in _PENDING]
+        failed = [e for e in current if e.get("status") in ("REJECTED", "ERROR")]
+        head = (pending or failed or current)[-1]
+        metrics = head.get("metrics")
+        if metrics is None:
+            for evaluation in reversed(current):
+                if evaluation.get("status") == "PASSED" and evaluation.get("metrics"):
+                    metrics = evaluation["metrics"]
+                    break
+        return cls(
+            status=str(head.get("status")),
+            message=head.get("message"),
+            metrics=metrics,
+            kind=head.get("kind"),
+        )
+
+
+class Submission:
+    """A submission to a competition, refreshed from the platform on demand."""
+
+    def __init__(self, id: str, *, client: Optional["Client"] = None) -> None:
+        self.id = id
+        self._client = client
+        self._data: Dict[str, Any] = {}
+
+    @classmethod
+    def from_id(cls, id: str, *, client: Optional["Client"] = None) -> "Submission":
+        submission = cls(id, client=client)
+        submission.refresh()
+        return submission
+
+    @property
+    def client(self) -> "Client":
+        if self._client is None:
+            self._client = _default_client()
+        return self._client
+
+    def refresh(self) -> "Submission":
+        data = _send(self.client, SUBMISSION_QUERY, id=self.id)
+        node = data.get("node") if data else None
+        if not node or node.get("__typename") != "Submission":
+            raise SubmissionError(f"Submission {self.id} not found", code="SUBMISSION_NOT_FOUND")
+        self._data = node
+        return self
+
+    def _ensure(self) -> Dict[str, Any]:
+        if not self._data:
+            self.refresh()
+        return self._data
+
+    @property
+    def status(self) -> str:
+        """`DRAFT` or `SUBMITTED`."""
+        return str(self._ensure().get("status"))
+
+    @property
+    def evaluations(self) -> List[Dict[str, Any]]:
+        """Every evaluation of the submission, oldest first, as returned by the API."""
+        return list(self._ensure().get("evaluations") or [])
+
+    @property
+    def evaluation(self) -> Optional[EvaluationResult]:
+        """The current result, or None while there is no evaluation."""
+        return EvaluationResult.from_evaluations(self.evaluations)
+
+    @property
+    def settled(self) -> bool:
+        """Whether it is submitted and no evaluation is queued or running."""
+        evaluation = self.evaluation
+        return self.status == "SUBMITTED" and (evaluation is None or evaluation.settled)
+
+    def wait(
+        self, timeout: Optional[float] = None, poll_interval: float = 5.0
+    ) -> Optional[EvaluationResult]:
+        """Poll until the evaluation is settled, returning its result."""
+        deadline = None if timeout is None else time.monotonic() + timeout
+        self.refresh()
+        while not self.settled:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"Submission {self.id} was not evaluated within {timeout} seconds"
+                )
+            time.sleep(poll_interval)
+            self.refresh()
+        return self.evaluation
+
+    def __repr__(self) -> str:
+        if not self._data:
+            return f"Submission(id={self.id!r})"
+        evaluation = self.evaluation
+        return (
+            f"Submission(id={self.id!r}, status={self.status!r}, "
+            f"evaluation={evaluation!r})"
+        )
+
+
+def _default_client() -> "Client":
+    from aqora import Client
+    from aqora._provider.client import _run_sync
+
+    client = Client()
+    if not client.authenticated:
+        _run_sync(client.authenticate)
+    return client
+
+
+def _chunks(source: ArtifactSource):
+    if isinstance(source, Artifact):
+        source = source.path
+    if isinstance(source, (bytes, bytearray, memoryview)):
+        data = bytes(source)
+        for start in range(0, len(data), PART_SIZE):
+            yield data[start : start + PART_SIZE]
+        return
+    path = Path(source)
+    with open(path, "rb") as file:
+        while True:
+            chunk = file.read(PART_SIZE)
+            if not chunk:
+                return
+            yield chunk
+
+
+def _source_size(name: str, source: ArtifactSource) -> int:
+    if isinstance(source, Artifact):
+        source = source.path
+    if isinstance(source, (bytes, bytearray, memoryview)):
+        return len(source)
+    path = Path(source)
+    if not path.is_file():
+        raise FileNotFoundError(f"Artifact `{name}`: no file at {path}")
+    return path.stat().st_size
+
+
+def _upload(client: "Client", submission_id: str, name: str, source: ArtifactSource) -> None:
+    from aqora._provider.client import _run_sync
+
+    artifact_id = _send(
+        client,
+        CREATE_SUBMISSION_ARTIFACT_MUTATION,
+        submissionId=submission_id,
+        name=name,
+        contentType=None,
+    )["createSubmissionArtifact"]["id"]
+    etags = []
+    for part, chunk in enumerate(_chunks(source)):
+        url = _send(
+            client,
+            UPLOAD_SUBMISSION_ARTIFACT_PART_MUTATION,
+            submissionArtifactId=artifact_id,
+            part=part,
+            partSize=len(chunk),
+        )["uploadSubmissionArtifactPart"]
+        etags.append(_run_sync(lambda: client.s3_put(url, chunk), timeout=None))
+    _send(
+        client,
+        COMPLETE_SUBMISSION_ARTIFACT_MUTATION,
+        submissionArtifactId=artifact_id,
+        eTags=etags,
+    )
+
+
+def submit(
+    competition: str,
+    artifacts: Optional[Mapping[str, ArtifactSource]] = None,
+    /,
+    *,
+    wait: bool = False,
+    timeout: Optional[float] = None,
+    client: Optional["Client"] = None,
+    **named: ArtifactSource,
+) -> Submission:
+    """Submit files to the competition with the slug `competition`.
+
+    Pass each artifact as a path, as bytes or as an `Artifact`, by name:
+    `submit("my-competition", circuit=Path("circuit.qasm"))`, or as a mapping
+    for names that aren't Python identifiers:
+    `submit("my-competition", {"circuit.qasm": "out/circuit.qasm"})`.
+
+    The submission is created, its artifacts uploaded and it is submitted for
+    evaluation. With `wait=True`, this returns once it is evaluated (see
+    `Submission.wait`). Raises `SubmissionError` when the platform refuses it,
+    e.g. after the deadline or once the daily limit is reached.
+    """
+    files: Dict[str, ArtifactSource] = dict(artifacts or {})
+    for name, source in named.items():
+        if name in files:
+            raise ValueError(f"Artifact `{name}` is given twice")
+        files[name] = source
+
+    client = client or _default_client()
+    spec = _send(client, COMPETITION_QUERY, slug=competition).get("competitionBySlug")
+    if not spec:
+        raise SubmissionError(
+            f"Competition `{competition}` not found", code="COMPETITION_NOT_FOUND"
+        )
+    expected = [artifact["name"] for artifact in spec.get("artifacts") or []]
+    unknown = [name for name in files if name not in expected]
+    if unknown:
+        raise ValueError(
+            f"The competition has no artifact named {', '.join(f'`{n}`' for n in unknown)}"
+            f" (expected: {', '.join(f'`{n}`' for n in expected) or 'none'})"
+        )
+    missing = [name for name in expected if name not in files]
+    if missing:
+        raise SubmissionError(
+            f"Missing artifacts: {', '.join(missing)}",
+            code="MISSING_SUBMISSION_ARTIFACTS",
+            extensions={"artifacts": missing},
+        )
+    for name, source in files.items():
+        if _source_size(name, source) == 0:
+            raise ValueError(f"Artifact `{name}` is empty")
+
+    submission_id = _send(client, CREATE_SUBMISSION_MUTATION, competitionId=spec["id"])[
+        "createSubmission"
+    ]["node"]["id"]
+    try:
+        for name in expected:
+            _upload(client, submission_id, name, files[name])
+        data = _send(client, SUBMIT_SUBMISSION_MUTATION, submissionId=submission_id)
+    except BaseException:
+        try:
+            _send(client, DELETE_SUBMISSION_MUTATION, submissionId=submission_id)
+        except Exception:
+            pass
+        raise
+
+    submission = Submission(submission_id, client=client)
+    submission._data = data["submitSubmission"]
+    if wait:
+        submission.wait(timeout=timeout)
+    return submission
