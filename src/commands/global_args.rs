@@ -112,6 +112,8 @@ pub struct GlobalArgs {
         global = true
     )]
     pub no_tick: bool,
+    #[arg(skip)]
+    pub program_path: PathBuf,
 }
 
 impl GlobalArgs {

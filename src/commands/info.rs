@@ -9,8 +9,6 @@ use graphql_client::GraphQLQuery;
 use indicatif::ProgressBar;
 use pyo3::{prelude::PyAnyMethods, Python};
 use serde::Serialize;
-use std::env::{args, current_exe};
-use which::which;
 
 #[derive(GraphQLQuery)]
 #[graphql(
@@ -40,16 +38,6 @@ pub async fn info(_: Info, global: GlobalArgs) -> Result<()> {
             .and_then(|sys| sys.getattr(pyo3::intern!(py, "prefix")))
             .and_then(|prefix| prefix.extract::<String>())
     });
-    let command = {
-        if let Ok(path) = current_exe() {
-            path.display().to_string()
-        } else {
-            let command = args().next().unwrap_or_else(|| "aqora".to_string());
-            which(&command)
-                .map(|c| c.display().to_string())
-                .unwrap_or(command)
-        }
-    };
     let uv_path = locate_uv(global.uv.as_ref()).await;
     let uv_version = {
         if let Some(uv_path) = uv_path.as_ref() {
@@ -62,7 +50,7 @@ pub async fn info(_: Info, global: GlobalArgs) -> Result<()> {
         }
     };
     let viewer = get_viewer_info(&global).await;
-    tracing::info!("Command {}", command);
+    tracing::info!("Command {}", global.program_path.display());
     tracing::info!("Version {}", manifest_version());
     tracing::info!("Python {}", python_version());
     tracing::info!(
