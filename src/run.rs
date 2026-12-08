@@ -47,28 +47,29 @@ fn find_venv_aqora(name: impl AsRef<Path>, cli: &Cli) -> Option<PathBuf> {
     }
 }
 
-pub fn run<I, T>(args: I) -> u8
+pub fn run<I, T>(args: I, program_path: impl Into<PathBuf>) -> u8
 where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
-    let cli = if cfg!(debug_assertions) {
-        let args = args.into_iter().map(|s| s.into()).collect::<Vec<_>>();
+    let args = args.into_iter().map(|s| s.into()).collect::<Vec<_>>();
+
+    let mut cli = if cfg!(debug_assertions) {
         Cli::parse_from(args.clone())
     } else {
-        let mut args = args.into_iter().map(|s| s.into()).collect::<Vec<_>>();
         let cli = Cli::parse_from(args.clone());
-        let name = args.remove(0);
-        if let Some(venv_aqora) = find_venv_aqora(name, &cli) {
-            args.push("--ignore-venv-aqora".into());
+        if let Some(venv_aqora) = find_venv_aqora(&args[0], &cli) {
             let status = std::process::Command::new(venv_aqora)
-                .args(args)
+                .arg("--ignore-venv-aqora")
+                .args(&args[1..])
                 .status()
                 .unwrap();
             return status.code().unwrap_or(1).try_into().unwrap_or(1);
         }
         cli
     };
+
+    cli.global.program_path = program_path.into();
 
     let tokio = tokio_runtime();
     pyo3_async_runtimes::tokio::init_with_runtime(tokio).unwrap();

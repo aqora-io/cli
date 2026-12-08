@@ -2,6 +2,7 @@ mod add;
 mod auth;
 mod clean;
 mod dataset;
+mod git;
 mod global_args;
 mod info;
 mod install;
@@ -28,6 +29,7 @@ use add::{add, Add};
 use auth::{auth, Auth};
 use clean::{clean, Clean};
 use dataset::{dataset, Dataset};
+use git::{git, Git};
 use info::{info, Info};
 use install::{install, Install};
 use job::{job, Job};
@@ -102,6 +104,10 @@ pub enum Commands {
     #[command(hide = true)]
     Info(Info),
     Lab(Lab),
+    Git {
+        #[command(subcommand)]
+        args: Git,
+    },
 }
 
 impl Cli {
@@ -117,6 +123,7 @@ impl Cli {
                 Commands::Install(args) => install(args, global).await,
                 Commands::New { args } => new(args, global).await,
                 Commands::Dataset { args } => dataset(args, global).await,
+                Commands::Git { args } => git(args, global).await,
                 Commands::Model { args } => model(args, global).await,
                 Commands::Job { args } => job(args, global).await,
                 Commands::Pair(args) => pair(args, global).await,

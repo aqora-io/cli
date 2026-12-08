@@ -23,14 +23,19 @@ name = "aqora"
 
 [features]
 default = []
-extension-module = ["pyo3/extension-module", "pyo3/abi3-py310", "pyo3/abi3"]
+extension-module = [
+    "pyo3/extension-module",
+    "pyo3/abi3-py310",
+    "pyo3/abi3",
+    "pyo3/generate-import-lib",
+]
 
 [dependencies]
 aqora-client = { path = "client" }
 aqora-archiver = { path = "archiver", features = [
-  "indicatif",
-  "tokio",
-  "tracing",
+    "indicatif",
+    "tokio",
+    "tracing",
 ] }
 aqora-config = { path = "config" }
 aqora-runner = { path = "runner", features = ["clap"] }
@@ -60,25 +65,25 @@ owo-colors = { version = "4.0", features = ["supports-colors"] }
 passterm = "2.0"
 pyo3 = { version = "0.28", features = ["serde", "chrono"] }
 pyo3-async-runtimes = { version = "0.28", features = [
-  "attributes",
-  "tokio-runtime",
+    "attributes",
+    "tokio-runtime",
 ] }
 qio = { git = "https://github.com/aqora-io/qio-rs", rev = "492b2c3c5e4565a319d29c6e184036540f753938" }
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = [
-  "stream",
-  "rustls-tls",
+    "stream",
+    "rustls-tls",
 ] }
 rmp-serde = "1.1.2"
 sentry = { version = "0.38", default-features = false, features = [
-  "backtrace",
-  "contexts",
-  "debug-images",
-  "panic",
-  "reqwest",
-  "rustls",
-  "tower",
-  "tracing",
+    "backtrace",
+    "contexts",
+    "debug-images",
+    "panic",
+    "reqwest",
+    "rustls",
+    "tower",
+    "tracing",
 ] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
@@ -87,14 +92,14 @@ supports-color = "3.0"
 tempfile = "3.9"
 thiserror = "1.0"
 tokio = { version = "1", features = [
-  "macros",
-  "rt",
-  "rt-multi-thread",
-  "sync",
-  "signal",
-  "fs",
-  "process",
-  "io-util",
+    "macros",
+    "rt",
+    "rt-multi-thread",
+    "sync",
+    "signal",
+    "fs",
+    "process",
+    "io-util",
 ] }
 tokio-stream = { version = "0.1", features = ["io-util"] }
 tokio-util = { version = "0.7", features = ["io", "rt"] }

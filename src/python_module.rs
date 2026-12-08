@@ -40,7 +40,8 @@ pub fn main(py: Python<'_>) -> PyResult<()> {
     let _sentry = crate::sentry::setup();
     let sys = py.import("sys")?;
     let argv = sys.getattr("argv")?.extract::<Vec<OsString>>()?;
-    let exit_code = py.detach(|| crate::run(argv));
+    let program_path: std::path::PathBuf = argv[0].as_os_str().into();
+    let exit_code = py.detach(|| crate::run(argv, program_path));
     sys.getattr("exit")?.call1((exit_code,))?;
     Ok(())
 }
