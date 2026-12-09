@@ -1,6 +1,11 @@
-query CompetitionSubmissions($slug: String!, $entityId: ID!, $first: Int!) {
+query CompetitionSubmissions(
+  $slug: String!
+  $entityId: ID!
+  $first: Int!
+  $order: SubmissionOrder!
+) {
   competitionBySlug(slug: $slug) {
-    submissions(entityId: $entityId, first: $first) {
+    submissions(entityId: $entityId, first: $first, order: $order) {
       nodes {
         ...SubmissionFields
       }
@@ -13,6 +18,7 @@ fragment SubmissionFields on Submission {
   status
   createdAt
   submittedAt
+  score
   artifacts {
     name
     contentType

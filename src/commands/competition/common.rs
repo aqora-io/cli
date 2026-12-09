@@ -238,6 +238,10 @@ pub struct SubmissionView {
     pub status: String,
     pub created_at: DateTime,
     pub submitted_at: Option<DateTime>,
+    /// The weighted sum of the competition's weighted metrics and jury
+    /// score, once all are known.
+    #[serde(default)]
+    pub score: Option<f64>,
     pub artifacts: Vec<SubmissionArtifactView>,
     pub evaluations: Vec<EvaluationView>,
 }
@@ -270,6 +274,7 @@ impl SubmissionView {
             "status": self.status,
             "createdAt": self.created_at,
             "submittedAt": self.submitted_at,
+            "score": self.score,
             "settled": self.settled(),
             "result": self.result(),
             "artifacts": self.artifacts,
@@ -390,6 +395,9 @@ pub fn print_submission(submission: &SubmissionView) {
     }
     if !metrics.is_empty() {
         println!("  Metrics:   {metrics}");
+    }
+    if let Some(score) = submission.score {
+        println!("  Score:     {score}");
     }
     if !message.is_empty() {
         println!("  Message:");

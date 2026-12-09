@@ -952,3 +952,14 @@ def test_documents_match_the_schema():
     ]
     for document in documents:
         assert graphql.validate(schema, graphql.parse(document)) == []
+
+
+def test_submission_exposes_its_score() -> None:
+    from aqora.competitions import Submission
+
+    submission = Submission("U3VibWlzc2lvbjox", client=object())  # type: ignore[arg-type]
+    submission._data = {"status": "SUBMITTED", "score": 7, "evaluations": []}
+    assert submission.score == 7.0
+    assert "score=7.0" in repr(submission)
+    submission._data = {"status": "SUBMITTED", "score": None, "evaluations": []}
+    assert submission.score is None

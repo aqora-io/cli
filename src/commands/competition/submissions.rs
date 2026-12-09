@@ -26,6 +26,9 @@ pub struct Submissions {
     /// How many submissions to list, newest first
     #[arg(short = 'n', long, default_value_t = 20)]
     limit: u32,
+    /// List the highest scored first instead (unscored last)
+    #[arg(long)]
+    by_score: bool,
     /// Print machine-readable JSON
     #[arg(long)]
     json: bool,
@@ -53,6 +56,11 @@ pub async fn submissions(args: Submissions, global: GlobalArgs) -> CommandResult
             slug: args.slug.clone(),
             entity_id: competitor.id,
             first: args.limit as i64,
+            order: if args.by_score {
+                competition_submissions::SubmissionOrder::SCORE
+            } else {
+                competition_submissions::SubmissionOrder::NEWEST
+            },
         })
         .await?
         .competition_by_slug
@@ -73,7 +81,14 @@ pub async fn submissions(args: Submissions, global: GlobalArgs) -> CommandResult
         return Ok(());
     }
     let mut table = global.table();
-    table.set_header(vec!["ID", "Submitted", "Result", "Metrics", "Message"]);
+    table.set_header(vec![
+        "ID",
+        "Submitted",
+        "Result",
+        "Score",
+        "Metrics",
+        "Message",
+    ]);
     for submission in &submissions {
         let (status, metrics, message) = result_cells(submission);
         let message = match message.lines().next() {
@@ -90,6 +105,10 @@ pub async fn submissions(args: Submissions, global: GlobalArgs) -> CommandResult
                 .map(|at| at.to_rfc3339())
                 .unwrap_or_else(|| "draft".into()),
             status,
+            submission
+                .score
+                .map(|score| score.to_string())
+                .unwrap_or_default(),
             metrics,
             message,
         ]);

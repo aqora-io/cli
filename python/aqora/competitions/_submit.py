@@ -44,6 +44,7 @@ fragment SubmissionFields on Submission {{
   status
   createdAt
   submittedAt
+  score
   competition {{
     slug
   }}
@@ -264,6 +265,13 @@ class Submission:
         return str(self._ensure().get("status"))
 
     @property
+    def score(self) -> Optional[float]:
+        """The weighted sum of the competition's weighted metrics and jury
+        score (higher is better), or None until all of them are known."""
+        score = self._ensure().get("score")
+        return None if score is None else float(score)
+
+    @property
     def evaluations(self) -> List[Dict[str, Any]]:
         """Every evaluation of the submission, oldest first, as returned by the API."""
         return list(self._ensure().get("evaluations") or [])
@@ -300,7 +308,7 @@ class Submission:
         evaluation = self.evaluation
         return (
             f"Submission(id={self.id!r}, status={self.status!r}, "
-            f"evaluation={evaluation!r})"
+            f"evaluation={evaluation!r}, score={self.score!r})"
         )
 
 

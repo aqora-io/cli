@@ -716,6 +716,11 @@ type Competition implements ForumOwner & Subscribable & Node & Taggable & Reward
 	How many submissions a competitor can submit over any day.
 	"""
 	maxSubmissionsPerDay: Int
+	"""
+	The weight of the jury's mean score (out of 100) in a submission's
+	score, if it counts.
+	"""
+	juryWeight: Float
 	id: ID!
 	forumOwnerKind: ForumOwnerKind!
 	description: String
@@ -733,6 +738,12 @@ type Competition implements ForumOwner & Subscribable & Node & Taggable & Reward
 	"""
 	metrics: [CompetitionMetric!]!
 	"""
+	Whether the competition has a submission, drafts included: from then on
+	its artifacts and metrics can no longer be added, removed or renamed,
+	nor its metrics change kind.
+	"""
+	submissionSpecLocked: Boolean!
+	"""
 	The notebook verifying and profiling submissions.
 	"""
 	evaluator: CompetitionEvaluator
@@ -745,14 +756,18 @@ type Competition implements ForumOwner & Subscribable & Node & Taggable & Reward
 	"""
 	evaluatorTemplate: String!
 	"""
-	The submissions, newest first: every submitted one (the leaderboard),
-	and the viewer's own drafts.
+	The submissions: every submitted one (the leaderboard), and the
+	viewer's own drafts.
 	"""
 	submissions(		after: String,		before: String,		first: Int,		last: Int,
 		"""
 		Only the submissions of this competitor (a user or a team).
 		"""
-		entityId: ID,		status: SubmissionStatus
+		entityId: ID,		status: SubmissionStatus,		order: SubmissionOrder! = NEWEST,
+		"""
+		Only the best submission of each competitor: the highest scored, or the latest while none is.
+		"""
+		bestPerCompetitor: Boolean! = false
 	): SubmissionConnection!
 	"""
 	The entity the viewer competes as: the team they joined the
@@ -994,6 +1009,10 @@ type CompetitionMetric {
 	kind: CompetitionMetricKind!
 	direction: CompetitionMetricDirection!
 	description: String
+	"""
+	The metric's weight in a submission's score, if it counts.
+	"""
+	weight: Float
 	order: Int!
 }
 
@@ -1019,6 +1038,12 @@ input CompetitionMetricInput {
 	kind: CompetitionMetricKind!
 	direction: CompetitionMetricDirection! = NONE
 	description: String
+	"""
+	The metric's weight in a submission's score (see
+	`Submission.score`); none leaves it out. Only integer and float
+	metrics can be weighted.
+	"""
+	weight: Float
 }
 
 enum CompetitionMetricKind {
@@ -4063,6 +4088,14 @@ type Submission implements Node {
 	status: SubmissionStatus!
 	createdAt: DateTime!
 	submittedAt: DateTime
+	"""
+	The weighted sum of the competition's weighted metrics and of the
+	jury's mean score (out of 100), see `CompetitionMetric.weight` and
+	`Competition.juryWeight`; higher is better. None until all of them
+	are known: the submission is accepted and profiled, and reviewed when
+	the jury's score counts.
+	"""
+	score: Float
 	id: ID!
 	viewerCan(action: Action!, asEntity: UsernameOrID): Boolean!
 	competition: Competition!
@@ -4165,6 +4198,22 @@ type SubmissionEdge {
 }
 
 """
+The submissions to a competition, newest first. Drafts are only listed for
+the viewer's own competitor.
+How the submissions of a competition are sorted.
+"""
+enum SubmissionOrder {
+	"""
+	Newest first.
+	"""
+	NEWEST
+	"""
+	Highest score first, then the earliest; those without a score last.
+	"""
+	SCORE
+}
+
+"""
 How many submissions a competitor has left today.
 """
 type SubmissionQuota {
@@ -4201,6 +4250,9 @@ type SubmissionReview implements Node {
 }
 
 input SubmissionReviewInput {
+	"""
+	Out of 100.
+	"""
 	score: Float
 	comment: String
 }
@@ -4529,12 +4581,21 @@ input UpdateCompetitionSubmissionSettingsInput {
 	"""
 	evaluator: CompetitionEvaluatorInput
 	"""
-	Replaces the artifacts, in order. Artifacts are matched by name: a
-	removed artifact is deleted along with the files submitted for it.
+	The weight of the jury's mean score (out of 100) in a submission's
+	score (see `Submission.score`); none leaves it out.
+	"""
+	juryWeight: Float
+	"""
+	Replaces the artifacts, in order. Artifacts are matched by name.
+	Once the competition has a submission (see
+	`Competition.submissionSpecLocked`), artifacts can no longer be added,
+	removed or renamed.
 	"""
 	artifacts: [CompetitionArtifactInput!]
 	"""
-	Replaces the metrics, in order. Metrics are matched by name.
+	Replaces the metrics, in order. Metrics are matched by name. Once the
+	competition has a submission, metrics can no longer be added, removed,
+	renamed or change kind.
 	"""
 	metrics: [CompetitionMetricInput!]
 }
