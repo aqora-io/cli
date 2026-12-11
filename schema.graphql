@@ -734,6 +734,16 @@ type Competition implements ForumOwner & Subscribable & Node & Taggable & Reward
 	final.
 	"""
 	maxEvaluationAttempts: Int!
+	"""
+	Whether the jury's score is private, like a private metric: only the
+	host and the jury see it until the results are published.
+	"""
+	juryScorePrivate: Boolean!
+	"""
+	When everyone sees the private metrics and full scores: until then,
+	the leaderboard ranks by public score.
+	"""
+	resultsPublishedAt: DateTime
 	id: ID!
 	forumOwnerKind: ForumOwnerKind!
 	description: String
@@ -782,6 +792,11 @@ type Competition implements ForumOwner & Subscribable & Node & Taggable & Reward
 		"""
 		bestPerCompetitor: Boolean! = false
 	): SubmissionConnection!
+	"""
+	Whether the viewer sees the private metrics and full scores: the host
+	and the jury always, everyone once the results are published.
+	"""
+	viewerSeesPrivateResults: Boolean!
 	"""
 	The entity the viewer competes as: the team they joined the
 	competition as, or themselves. None unless they are a competitor.
@@ -1025,6 +1040,11 @@ type CompetitionMetric {
 	The metric's weight in a submission's score, if it counts.
 	"""
 	weight: Float
+	"""
+	Whether only the host and the jury see its values, until the
+	competition's results are published.
+	"""
+	private: Boolean!
 	order: Int!
 }
 
@@ -1043,6 +1063,11 @@ input CompetitionMetricInput {
 	metrics can be weighted.
 	"""
 	weight: Float
+	"""
+	Whether only the host and the jury see its values until the results
+	are published (see `Competition.resultsPublishedAt`).
+	"""
+	private: Boolean! = false
 }
 
 enum CompetitionMetricKind {
@@ -1924,10 +1949,6 @@ type Evaluation implements Node {
 	kind: EvaluationKind!
 	status: EvaluationStatus!
 	"""
-	The metrics the evaluator measured, keyed by metric name.
-	"""
-	metrics: JSON
-	"""
 	How many times the evaluation was retried after an infrastructure
 	failure.
 	"""
@@ -1939,6 +1960,12 @@ type Evaluation implements Node {
 	id: ID!
 	viewerCan(action: Action!, asEntity: UsernameOrID): Boolean!
 	submission: Submission!
+	"""
+	The metrics the evaluator measured, keyed by metric name: the private
+	ones only to whoever sees the competition's private results
+	(`Competition.viewerSeesPrivateResults`).
+	"""
+	metrics: JSON
 	"""
 	What the evaluator said about the submission, e.g. why it rejected
 	it. Only the competitor, the host and the jury can read it.
@@ -4094,13 +4121,11 @@ type Submission implements Node {
 	createdAt: DateTime!
 	submittedAt: DateTime
 	"""
-	The weighted sum of the competition's weighted metrics and of the
-	jury's mean score (out of 100), see `CompetitionMetric.weight` and
-	`Competition.juryWeight`; higher is better. None until all of them
-	are known: the submission is accepted and profiled, and reviewed when
-	the jury's score counts.
+	The same as `score`, of its public inputs only: the weighted metrics
+	that aren't private, and the jury's score unless private. It ranks
+	the leaderboard until the competition's results are published.
 	"""
-	score: Float
+	publicScore: Float
 	id: ID!
 	viewerCan(action: Action!, asEntity: UsernameOrID): Boolean!
 	competition: Competition!
@@ -4133,6 +4158,15 @@ type Submission implements Node {
 	measured them.
 	"""
 	profile: Evaluation
+	"""
+	The weighted sum of the competition's weighted metrics and of the
+	jury's mean score (out of 100), see `CompetitionMetric.weight` and
+	`Competition.juryWeight`; higher is better. None until all of them
+	are known (the submission is accepted and profiled, and reviewed when
+	the jury's score counts), and to whoever doesn't see the
+	competition's private results (`Competition.viewerSeesPrivateResults`).
+	"""
+	score: Float
 	"""
 	The jury's reviews. Only the host and the jury can read them.
 	"""
@@ -4591,6 +4625,15 @@ input UpdateCompetitionSubmissionSettingsInput {
 	score (see `Submission.score`); none leaves it out.
 	"""
 	juryWeight: Float
+	"""
+	Whether the jury's score is private, like a private metric.
+	"""
+	juryScorePrivate: Boolean
+	"""
+	When everyone sees the private metrics and full scores; until then,
+	the leaderboard ranks by public score. Typically the deadline.
+	"""
+	resultsPublishedAt: DateTime
 	"""
 	The largest file a submission can contain, in bytes.
 	"""

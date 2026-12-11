@@ -105,10 +105,11 @@ pub async fn submissions(args: Submissions, global: GlobalArgs) -> CommandResult
                 .map(|at| at.to_rfc3339())
                 .unwrap_or_else(|| "draft".into()),
             status,
-            submission
-                .score
-                .map(|score| score.to_string())
-                .unwrap_or_default(),
+            match (submission.score, submission.public_score) {
+                (Some(score), _) => score.to_string(),
+                (None, Some(public)) => format!("{public} (public)"),
+                (None, None) => String::new(),
+            },
             metrics,
             message,
         ]);

@@ -10,6 +10,7 @@ fragment SubmissionFields on Submission {
   createdAt
   submittedAt
   score
+  publicScore
   artifacts {
     name
     contentType

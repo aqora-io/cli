@@ -313,6 +313,10 @@ pub struct SubmissionView {
     /// score, once all are known.
     #[serde(default)]
     pub score: Option<f64>,
+    /// The same of the public inputs only (no private metric): what ranks
+    /// the leaderboard until the competition's results are published.
+    #[serde(default)]
+    pub public_score: Option<f64>,
     pub artifacts: Vec<SubmissionArtifactView>,
     pub evaluations: Vec<EvaluationView>,
 }
@@ -344,6 +348,7 @@ impl SubmissionView {
             "createdAt": self.created_at,
             "submittedAt": self.submitted_at,
             "score": self.score,
+            "publicScore": self.public_score,
             "settled": self.settled(),
             "result": self.result(),
             "artifacts": self.artifacts,
@@ -517,6 +522,12 @@ pub fn print_submission(submission: &SubmissionView) {
     }
     if let Some(score) = submission.score {
         println!("  Score:     {score}");
+    }
+    if let Some(score) = submission
+        .public_score
+        .filter(|_| submission.score.is_none())
+    {
+        println!("  Public score: {score} (the full score is out once results are published)");
     }
     if !message.is_empty() {
         println!("  Message:");

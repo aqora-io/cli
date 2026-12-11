@@ -45,6 +45,7 @@ fragment SubmissionFields on Submission {{
   createdAt
   submittedAt
   score
+  publicScore
   competition {{
     slug
   }}
@@ -290,6 +291,14 @@ class Submission:
         """The weighted sum of the competition's weighted metrics and jury
         score (higher is better), or None until all of them are known."""
         score = self._ensure().get("score")
+        return None if score is None else float(score)
+
+    @property
+    def public_score(self) -> Optional[float]:
+        """The same as `score` of its public inputs only (no private metric),
+        which ranks the leaderboard until the competition's results are
+        published; `score` is None to competitors until then."""
+        score = self._ensure().get("publicScore")
         return None if score is None else float(score)
 
     @property
