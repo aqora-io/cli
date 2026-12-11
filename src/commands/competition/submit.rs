@@ -3,6 +3,7 @@ use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 use aqora_client::{
     error::BoxError,
     multipart::{BufferOptions, Multipart},
+    retry::{BackoffRetryLayer, ExponentialBackoffBuilder, RetryStatusCodeRange},
     Client,
 };
 use async_trait::async_trait;
@@ -183,7 +184,14 @@ async fn upload_artifact(
     let buffer_options = BufferOptions::default()
         .for_total_size(size as usize)
         .for_concurrency(UPLOAD_CONCURRENCY);
-    let mut upload = client
+    // Each part's PUT is retried with backoff: one dropped connection should
+    // not fail the whole submission.
+    let mut s3_client = client.clone();
+    s3_client.s3_layer(BackoffRetryLayer::new(
+        RetryStatusCodeRange::for_client_and_server_errors(),
+        ExponentialBackoffBuilder::default(),
+    ));
+    let mut upload = s3_client
         .multipart(SubmissionArtifactMultipart { id: artifact_id })
         .with_buffer_options(buffer_options)
         .map_err(|err| error::system(&format!("Invalid upload options: {err}"), ""))?;
@@ -389,15 +397,19 @@ pub async fn submit(args: Submit, global: GlobalArgs) -> CommandResult {
         Ok(submission) => submission,
         Err(failure) => {
             // Don't leave a half-made draft behind.
-            if let Err(err) = client
+            let deleted = match client
                 .send::<DeleteSubmission>(delete_submission::Variables {
                     submission_id: submission_id.clone(),
                 })
                 .await
             {
-                tracing::warn!("Could not delete the draft submission: {err}");
-            }
-            return Err(failure);
+                Ok(_) => true,
+                Err(err) => {
+                    tracing::warn!("Could not delete the draft submission: {err}");
+                    false
+                }
+            };
+            return Err(draft_failure(failure, &submission_id, deleted));
         }
     };
 
@@ -432,9 +444,34 @@ pub async fn submit(args: Submit, global: GlobalArgs) -> CommandResult {
     }
 }
 
+/// A failure after the draft `submission_id` was created: it names the
+/// submission, and whether the draft was deleted.
+fn draft_failure(failure: Failure, submission_id: &str, deleted: bool) -> Failure {
+    let mut failure = failure.with_submission(submission_id);
+    if let Some(submission) = failure
+        .details
+        .get_mut("submission")
+        .and_then(Value::as_object_mut)
+    {
+        submission.insert("deleted".into(), Value::Bool(deleted));
+    }
+    failure
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_draft_is_named_in_json_errors() {
+        let failure = Failure::from(error::system("Failed to upload artifact `c`: reset", ""));
+        let failure = draft_failure(failure, "S", true);
+        assert_eq!(failure.details["kind"], "system");
+        assert_eq!(
+            failure.details["submission"],
+            json!({ "id": "S", "uuid": "S", "deleted": true })
+        );
+    }
 
     #[test]
     fn artifacts_are_name_equals_path() {

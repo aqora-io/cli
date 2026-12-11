@@ -143,6 +143,14 @@ mutation DeleteSubmission($submissionId: ID!) {
 
 _PENDING = ("QUEUED", "RUNNING")
 
+# Attempts at each part upload, and the waits between them.
+PART_UPLOAD_RETRY_DELAYS = (1.0, 4.0)
+# While waiting: the first wait after a failed poll, its growth, its cap, and
+# how many polls in a row may fail before the wait gives up.
+POLL_RETRY_DELAY = 5.0
+POLL_RETRY_MAX_DELAY = 60.0
+POLL_MAX_FAILURES = 8
+
 
 class SubmissionError(Exception):
     """The platform refused a submission step.
@@ -182,6 +190,19 @@ def _send(client: "Client", query: str, **variables: Any) -> Any:
                 extensions=extensions,
             ) from error
         raise
+
+
+def _is_transient(error: BaseException) -> bool:
+    """Whether `error` is worth retrying: a network error or an error status
+    from the platform (no GraphQL errors), or the platform's own
+    `INTERNAL_SERVER_ERROR`."""
+    from aqora import ClientError
+
+    if isinstance(error, SubmissionError):
+        return error.code == "INTERNAL_SERVER_ERROR"
+    if isinstance(error, ClientError):
+        return not getattr(error, "graphql_errors", None)
+    return isinstance(error, (ConnectionError, TimeoutError))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -290,16 +311,38 @@ class Submission:
     def wait(
         self, timeout: Optional[float] = None, poll_interval: float = 5.0
     ) -> Optional[EvaluationResult]:
-        """Poll until the evaluation is settled, returning its result."""
+        """Poll until the evaluation is settled, returning its result.
+
+        A poll that fails transiently (a network error, the platform briefly
+        unavailable) is retried with exponential backoff; the wait gives up
+        after `POLL_MAX_FAILURES` in a row, or at `timeout`.
+        """
         deadline = None if timeout is None else time.monotonic() + timeout
-        self.refresh()
+
+        def timed_out() -> bool:
+            return deadline is not None and time.monotonic() >= deadline
+
+        def poll() -> None:
+            failures = 0
+            while True:
+                try:
+                    self.refresh()
+                    return
+                except Exception as error:
+                    failures += 1
+                    if not _is_transient(error) or failures >= POLL_MAX_FAILURES or timed_out():
+                        raise
+                    delay = min(POLL_RETRY_DELAY * 2 ** (failures - 1), POLL_RETRY_MAX_DELAY)
+                    time.sleep(delay)
+
+        poll()
         while not self.settled:
-            if deadline is not None and time.monotonic() >= deadline:
+            if timed_out():
                 raise TimeoutError(
                     f"Submission {self.id} was not evaluated within {timeout} seconds"
                 )
             time.sleep(poll_interval)
-            self.refresh()
+            poll()
         return self.evaluation
 
     def __repr__(self) -> str:
@@ -350,9 +393,22 @@ def _source_size(name: str, source: ArtifactSource) -> int:
     return path.stat().st_size
 
 
-def _upload(client: "Client", submission_id: str, name: str, source: ArtifactSource) -> None:
+def _put_part(client: "Client", url: str, chunk: bytes) -> str:
+    """PUT one part, retrying a failed attempt; its ETag."""
     from aqora._provider.client import _run_sync
 
+    attempt = 0
+    while True:
+        try:
+            return _run_sync(lambda: client.s3_put(url, chunk), timeout=None)
+        except Exception:
+            if attempt >= len(PART_UPLOAD_RETRY_DELAYS):
+                raise
+            time.sleep(PART_UPLOAD_RETRY_DELAYS[attempt])
+            attempt += 1
+
+
+def _upload(client: "Client", submission_id: str, name: str, source: ArtifactSource) -> None:
     artifact_id = _send(
         client,
         CREATE_SUBMISSION_ARTIFACT_MUTATION,
@@ -369,7 +425,7 @@ def _upload(client: "Client", submission_id: str, name: str, source: ArtifactSou
             part=part,
             partSize=len(chunk),
         )["uploadSubmissionArtifactPart"]
-        etags.append(_run_sync(lambda: client.s3_put(url, chunk), timeout=None))
+        etags.append(_put_part(client, url, chunk))
     _send(
         client,
         COMPLETE_SUBMISSION_ARTIFACT_MUTATION,

@@ -1,6 +1,8 @@
 """The values an evaluator notebook receives and raises: `Artifact` and `Rejected`.
 
-Standard library only: this runs inside every evaluation.
+This module itself needs only the standard library, but it is imported as part
+of the `aqora` package, whose `__init__` loads the native `aqora` extension: an
+evaluator's environment needs the `aqora-cli` package installed.
 """
 
 from __future__ import annotations
@@ -9,13 +11,16 @@ import mimetypes
 import os
 import shutil
 import tempfile
+import http.client
 import threading
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import IO, Optional, Union
+from typing import IO, Optional, Sequence, Union
 
-__all__ = ["Artifact", "Rejected"]
+__all__ = ["Artifact", "ArtifactUnavailable", "Rejected"]
 
 
 class Rejected(Exception):
@@ -33,8 +38,21 @@ class Rejected(Exception):
         return self.reason
 
 
+class ArtifactUnavailable(OSError):
+    """A submitted file could not be downloaded: a network error, a timeout or
+    an error status from the storage behind its URL.
+
+    This says nothing about the submission, so it is never the contestant's
+    fault: the evaluation harness turns it into a transient failure, retried
+    by the platform, even when an evaluator catches it (it is an `OSError`,
+    like the `urllib` errors it wraps) and rejects or fails instead.
+    """
+
+
 _DOWNLOAD_TIMEOUT = 300.0
 _CHUNK_SIZE = 1024 * 1024
+# Waits between download attempts.
+_DOWNLOAD_RETRY_DELAYS: Sequence[float] = (1.0, 4.0)
 
 
 def _suffix_for(name: str, content_type: Optional[str]) -> str:
@@ -90,6 +108,9 @@ class Artifact:
         self.size = size
         self._lock = threading.Lock()
         self._tempdir: Optional[tempfile.TemporaryDirectory] = None
+        # The download failure, if any: the harness checks it after the
+        # evaluator ran, whatever the evaluator made of the error.
+        self.unavailable: Optional[ArtifactUnavailable] = None
 
     @classmethod
     def from_path(
@@ -118,13 +139,13 @@ class Artifact:
         return self._url
 
     def open(self) -> IO[bytes]:
-        """The file's content as a binary file object; close it when done."""
-        with self._lock:
-            local = self._path
-        if local is not None:
-            return open(local, "rb")
-        assert self._url is not None
-        return urllib.request.urlopen(self._url, timeout=_DOWNLOAD_TIMEOUT)
+        """The file's content as a binary file object; close it when done.
+
+        A remote file is downloaded (once) first, as for `path`, so a network
+        error surfaces here as `ArtifactUnavailable`, never halfway through a
+        read.
+        """
+        return open(self.path, "rb")
 
     def read_bytes(self) -> bytes:
         with self.open() as file:
@@ -143,14 +164,33 @@ class Artifact:
 
     def _download(self) -> Path:
         assert self._url is not None
-        self._tempdir = tempfile.TemporaryDirectory(prefix="aqora-artifact-")
+        if self._tempdir is None:
+            self._tempdir = tempfile.TemporaryDirectory(prefix="aqora-artifact-")
         target = Path(self._tempdir.name) / (
             _safe_stem(self.name) + _suffix_for(self.name, self.content_type)
         )
-        with urllib.request.urlopen(self._url, timeout=_DOWNLOAD_TIMEOUT) as source:
-            with open(target, "wb") as sink:
-                shutil.copyfileobj(source, sink, _CHUNK_SIZE)
-        return target
+        attempt = 0
+        while True:
+            try:
+                with urllib.request.urlopen(self._url, timeout=_DOWNLOAD_TIMEOUT) as source:
+                    with open(target, "wb") as sink:
+                        shutil.copyfileobj(source, sink, _CHUNK_SIZE)
+                self.unavailable = None
+                return target
+            except (urllib.error.URLError, http.client.HTTPException, OSError) as error:
+                if isinstance(error, urllib.error.HTTPError):
+                    detail = f"HTTP {error.code}"
+                else:
+                    detail = str(getattr(error, "reason", None) or error) or type(error).__name__
+                if attempt >= len(_DOWNLOAD_RETRY_DELAYS):
+                    unavailable = ArtifactUnavailable(
+                        f"The submitted file for the artifact `{self.name}` could not "
+                        f"be downloaded: {detail}"
+                    )
+                    self.unavailable = unavailable
+                    raise unavailable from error
+                time.sleep(_DOWNLOAD_RETRY_DELAYS[attempt])
+                attempt += 1
 
     def __repr__(self) -> str:
         where = str(self._path) if self._url is None else urllib.parse.urlsplit(self._url).path

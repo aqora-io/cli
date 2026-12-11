@@ -18,10 +18,33 @@ Its contract with the competition:
 `profile`, or `verify,profile` (profiling only a submission `verify`
 accepted). Profiling only happens for a competition with metrics.
 
-Exiting with a message (`SystemExit("...")`) fails the evaluation with that
-message; exiting cleanly means the result was reported.
+Exit statuses (the platform runs this as a kubimo NotebookJob in module mode):
 
-Standard library only.
+- 0: the result was reported.
+- 1, with a message (`SystemExit("...")`): the evaluation failed for good
+  (a broken or out-of-date evaluator, a refused report); the message says why.
+- 75 (`EX_TEMPFAIL`): a transient infrastructure failure (a submitted file
+  that could not be downloaded, a report the platform did not take after its
+  retries); the platform runs the evaluation again. The message is written to
+  the file named by `KUBIMO_SUMMARY_FILE` (kubimo's termination message) and
+  to stderr.
+
+Environment, besides the evaluation's own (`AQORA_URL`, `AQORA_EVALUATION_ID`,
+`AQORA_EVALUATION_TOKEN`, `AQORA_EVALUATION_STEPS`, `AQORA_SUBMISSION_ID`,
+`AQORA_COMPETITION_ID`, `AQORA_SUBMISSION_ARTIFACTS`,
+`AQORA_COMPETITION_METRICS`): `AQORA_COMPETITION_ARTIFACTS`, optional, a JSON
+array of the competition's artifacts in order (`{"name", "content_type"}`),
+which `Input` is checked against; without it, against the submission's.
+`AQORA_EVALUATION_TOKEN`, `AQORA_EVALUATION_ID` and
+`AQORA_SUBMISSION_ARTIFACTS` are removed from the process environment once
+read, so nothing the evaluator spawns inherits them.
+
+The harness itself uses only the standard library, but it is part of the
+`aqora` package, whose `__init__` loads the native `aqora` extension: the
+evaluator's environment needs the `aqora-cli` package installed.
+
+Evaluators must never execute submitted code: they read, parse and measure
+the submitted files only.
 """
 
 from __future__ import annotations
@@ -43,11 +66,24 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Callable, Collection, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
+from typing import (
+    Any,
+    Callable,
+    Collection,
+    Dict,
+    FrozenSet,
+    List,
+    Mapping,
+    MutableMapping,
+    Optional,
+    Sequence,
+    Tuple,
+)
 
-from ._artifact import Artifact, Rejected
+from ._artifact import Artifact, ArtifactUnavailable, Rejected
 
 __all__ = [
+    "EXIT_TRANSIENT",
     "EvaluationContext",
     "Metric",
     "Outcome",
@@ -61,6 +97,20 @@ __all__ = [
 ]
 
 OUT_OF_DATE = "The evaluator is out of date with the competition"
+
+#: The exit status of a transient failure (`EX_TEMPFAIL`): kubimo reports it as
+#: a `TransientError`, which the platform retries.
+EXIT_TRANSIENT = 75
+
+#: Where kubimo's module mode reads a failed run's message from.
+SUMMARY_FILE_ENV = "KUBIMO_SUMMARY_FILE"
+
+# The longest summary kubimo keeps, in bytes.
+MAX_SUMMARY_BYTES = 2048
+
+#: Removed from the environment once read: secrets, and what only the harness
+#: needs, which nothing the evaluator spawns should inherit.
+SCRUBBED_ENV = ("AQORA_EVALUATION_TOKEN", "AQORA_SUBMISSION_ARTIFACTS", "AQORA_EVALUATION_ID")
 
 # The longest message the platform accepts.
 MAX_MESSAGE_LENGTH = 10_000
@@ -105,6 +155,12 @@ class Metric:
     kind: str
 
 
+@dataclasses.dataclass(frozen=True)
+class CompetitionArtifact:
+    name: str
+    content_type: Optional[str] = None
+
+
 @dataclasses.dataclass
 class EvaluationContext:
     aqora_url: str
@@ -116,6 +172,9 @@ class EvaluationContext:
     artifacts: Dict[str, Artifact]
     metrics: List[Metric]
     allow_insecure_host: bool = False
+    #: The competition's artifacts, in order; None from a platform that does
+    #: not send them, in which case the submission's stand in.
+    competition_artifacts: Optional[List[CompetitionArtifact]] = None
 
     @property
     def graphql_url(self) -> str:
@@ -131,6 +190,25 @@ class Outcome:
 
 def _fail(message: str) -> "typing.NoReturn":
     raise SystemExit(message)
+
+
+def _exit_transient(message: str) -> "typing.NoReturn":
+    """Fail with `EXIT_TRANSIENT`: the platform runs the evaluation again.
+
+    The message goes to stderr and, under kubimo, to its summary file, which
+    becomes the run's termination message.
+    """
+    print(message, file=sys.stderr)
+    summary = os.environ.get(SUMMARY_FILE_ENV)
+    if summary:
+        encoded = message.strip().encode("utf-8")
+        if len(encoded) > MAX_SUMMARY_BYTES:
+            encoded = encoded[: MAX_SUMMARY_BYTES - 3].decode("utf-8", "ignore").encode() + "…".encode()
+        try:
+            Path(summary).write_bytes(encoded)
+        except OSError as error:
+            print(f"warning: could not write {SUMMARY_FILE_ENV}: {error}", file=sys.stderr)
+    raise SystemExit(EXIT_TRANSIENT)
 
 
 def _out_of_date(detail: str) -> "typing.NoReturn":
@@ -197,6 +275,23 @@ def _parse_metrics(raw: Any) -> List[Metric]:
     return metrics
 
 
+def _parse_competition_artifacts(raw: Any) -> List[CompetitionArtifact]:
+    name = "AQORA_COMPETITION_ARTIFACTS"
+    if not isinstance(raw, list):
+        _fail(f"The evaluation environment is invalid: `{name}` is not a JSON array")
+    artifacts = []
+    for entry in raw:
+        if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
+            _fail(f"The evaluation environment is invalid: bad artifact {entry!r} in `{name}`")
+        content_type = entry.get("content_type")
+        artifacts.append(
+            CompetitionArtifact(
+                entry["name"], content_type if isinstance(content_type, str) else None
+            )
+        )
+    return artifacts
+
+
 def _truthy(value: Optional[str]) -> bool:
     return value is not None and value.strip().lower() in ("true", "1", "yes")
 
@@ -224,7 +319,20 @@ def read_context(environ: Optional[Mapping[str, str]] = None) -> EvaluationConte
         artifacts=_parse_artifacts(_env_json(environ, "AQORA_SUBMISSION_ARTIFACTS")),
         metrics=_parse_metrics(_env_json(environ, "AQORA_COMPETITION_METRICS")),
         allow_insecure_host=_truthy(environ.get("AQORA_ALLOW_INSECURE_HOST")),
+        competition_artifacts=(
+            _parse_competition_artifacts(_env_json(environ, "AQORA_COMPETITION_ARTIFACTS"))
+            if environ.get("AQORA_COMPETITION_ARTIFACTS")
+            else None
+        ),
     )
+
+
+def scrub_environ(environ: Optional[MutableMapping[str, str]] = None) -> None:
+    """Remove `SCRUBBED_ENV` from the environment, once the context is read."""
+    if environ is None:
+        environ = os.environ
+    for name in SCRUBBED_ENV:
+        environ.pop(name, None)
 
 
 # --- Notebook ----------------------------------------------------------------
@@ -425,7 +533,49 @@ def _call(name: str, function: Callable[..., Any], value: Any, path: Optional[Pa
         raise
     except Exception as error:
         traceback.print_exc()
+        unavailable = _unavailable_in(error)
+        if unavailable is not None:
+            _exit_transient(str(unavailable))
         message = f"{name} raised {type(error).__name__}"
+        if str(error):
+            message += f": {error}"
+        if path is not None:
+            message += _notebook_line(error, path)
+        _fail(message)
+
+
+def _unavailable_in(error: Optional[BaseException]) -> Optional[ArtifactUnavailable]:
+    """The `ArtifactUnavailable` that is, or caused, `error`."""
+    seen = set()
+    while error is not None and id(error) not in seen:
+        if isinstance(error, ArtifactUnavailable):
+            return error
+        seen.add(id(error))
+        error = error.__cause__ or error.__context__
+    return None
+
+
+def _check_available(artifacts: Mapping[str, Artifact]) -> None:
+    """Fail transiently if a submitted file could not be downloaded, whatever
+    the evaluator made of it (caught, rejected, raised something else)."""
+    for artifact in artifacts.values():
+        if artifact.unavailable is not None:
+            _exit_transient(str(artifact.unavailable))
+
+
+def _make_input(input_cls: type, artifacts: Mapping[str, Artifact], path: Optional[Path]) -> Any:
+    """`Input(**artifacts)`: `Rejected` from its `__post_init__` rejects the
+    submission; anything else is the evaluator's error."""
+    try:
+        return input_cls(**artifacts)
+    except Rejected:
+        raise
+    except Exception as error:
+        traceback.print_exc()
+        unavailable = _unavailable_in(error)
+        if unavailable is not None:
+            _exit_transient(str(unavailable))
+        message = f"Creating the evaluator's `Input` raised {type(error).__name__}"
         if str(error):
             message += f": {error}"
         if path is not None:
@@ -472,14 +622,33 @@ def evaluate(
     artifacts: Mapping[str, Artifact],
     metrics: Sequence[Metric],
 ) -> Outcome:
-    """Run the evaluator's functions on the submission's artifacts."""
-    if evaluator.input_cls is not None:
-        value: Any = evaluator.input_cls(**artifacts)
-    else:
-        value = None
+    """Run the evaluator's functions on the submission's artifacts.
 
+    A submitted file that could not be downloaded fails the run transiently
+    (`EXIT_TRANSIENT`), whatever the evaluator did about it.
+    """
+    try:
+        outcome = _evaluate(evaluator, steps=steps, artifacts=artifacts, metrics=metrics)
+    except SystemExit as exit:
+        if exit.code != EXIT_TRANSIENT:
+            _check_available(artifacts)
+        raise
+    _check_available(artifacts)
+    return outcome
+
+
+def _evaluate(
+    evaluator: Evaluator,
+    *,
+    steps: Collection[str],
+    artifacts: Mapping[str, Artifact],
+    metrics: Sequence[Metric],
+) -> Outcome:
     message: Optional[str] = None
     try:
+        value: Any = None
+        if evaluator.input_cls is not None:
+            value = _make_input(evaluator.input_cls, artifacts, evaluator.path)
         if "verify" in steps and evaluator.verify is not None:
             verdict = _call("verify", evaluator.verify, value, evaluator.path)
             if verdict is not None and not isinstance(verdict, str):
@@ -561,6 +730,23 @@ def _post(url: str, body: bytes) -> Dict[str, Any]:
         raise _Transient(f"invalid response ({error})") from error
 
 
+def _internal_errors(response: Any) -> Optional[str]:
+    """The messages of a response whose errors are all the platform's own
+    (`INTERNAL_SERVER_ERROR`, returned with HTTP 200), or None."""
+    errors = response.get("errors") if isinstance(response, dict) else None
+    if not errors or not isinstance(errors, list):
+        return None
+    codes = [
+        (error.get("extensions") or {}).get("code") if isinstance(error, dict) else None
+        for error in errors
+    ]
+    if any(code != "INTERNAL_SERVER_ERROR" for code in codes):
+        return None
+    return "; ".join(
+        str(error.get("message") or "internal server error") for error in errors
+    ) + " (INTERNAL_SERVER_ERROR)"
+
+
 def report(context: EvaluationContext, outcome: Outcome) -> str:
     """Report `outcome` to the platform, returning the evaluation's new status."""
     url = context.graphql_url
@@ -590,10 +776,15 @@ def report(context: EvaluationContext, outcome: Outcome) -> str:
     while True:
         try:
             response = _post(url, body)
+            internal = _internal_errors(response)
+            if internal:
+                raise _Transient(internal)
             break
         except _Transient as error:
             if attempt >= len(RETRY_DELAYS):
-                _fail(f"Reporting the evaluation failed: {error}")
+                _exit_transient(
+                    f"Reporting the evaluation failed after {attempt + 1} attempts: {error}"
+                )
             delay = RETRY_DELAYS[attempt]
             print(
                 f"warning: reporting the evaluation failed ({error}), retrying in {delay:g}s",
@@ -624,19 +815,39 @@ def report(context: EvaluationContext, outcome: Outcome) -> str:
 # --- Entry point -------------------------------------------------------------
 
 
+def _competition_artifacts(context: EvaluationContext) -> Dict[str, Artifact]:
+    """The submission's artifacts the evaluator receives: the competition's,
+    in its order, when the platform says what they are (failing if the
+    submission lacks one); else the submission's."""
+    if context.competition_artifacts is None:
+        return dict(context.artifacts)
+    missing = [
+        artifact.name
+        for artifact in context.competition_artifacts
+        if artifact.name not in context.artifacts
+    ]
+    if missing:
+        noun = "artifact" if len(missing) == 1 else "artifacts"
+        _fail(f"The submission has no file for the competition's {noun} {_names(missing)}")
+    return {spec.name: context.artifacts[spec.name] for spec in context.competition_artifacts}
+
+
 def run(notebook: os.PathLike | str, environ: Optional[Mapping[str, str]] = None) -> Tuple[Outcome, str]:
     context = read_context(environ)
+    if environ is None:
+        scrub_environ()
+    artifacts = _competition_artifacts(context)
     module = load_notebook(notebook)
     evaluator = check_contract(
         module,
         steps=context.steps,
-        artifacts=list(context.artifacts),
+        artifacts=list(artifacts),
         metrics=context.metrics,
     )
     outcome = evaluate(
         evaluator,
         steps=context.steps,
-        artifacts=context.artifacts,
+        artifacts=artifacts,
         metrics=context.metrics,
     )
     status = report(context, outcome)

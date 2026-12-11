@@ -32,17 +32,26 @@ pub struct CompetitionSubmissionSpec;
 pub struct SubmissionStatus;
 
 /// A command failure: the error shown to people, and its JSON form for
-/// `--json` (with the platform's error `code` and details when it gave any).
+/// `--json`: `message`, `kind` (`"user"`: something to fix on your side;
+/// `"system"`: the platform, the network or the CLI failed), the platform's
+/// error `code` and details when it gave any, and `submission` (`id`, `uuid`)
+/// once one was created.
 #[derive(Debug)]
 pub struct Failure {
     pub error: Box<Error>,
     pub details: Box<Value>,
+    /// Worth retrying: a network error, or the platform briefly failing.
+    pub transient: bool,
 }
 
 impl Failure {
     pub fn new(error: Error, code: Option<&str>, extra: Map<String, Value>) -> Self {
         let mut details = Map::new();
         details.insert("message".into(), Value::String(error.description()));
+        details.insert(
+            "kind".into(),
+            Value::String(if error.is_user() { "user" } else { "system" }.into()),
+        );
         if let Some(code) = code {
             details.insert("code".into(), Value::String(code.into()));
         }
@@ -50,13 +59,59 @@ impl Failure {
         Self {
             error: Box::new(error),
             details: Box::new(Value::Object(details)),
+            transient: false,
         }
     }
 
     pub fn user(code: &str, message: &str, advice: &str, extra: Map<String, Value>) -> Self {
         Self::new(error::user(message, advice), Some(code), extra)
     }
+
+    /// Names the submission the failure happened to, for `--json`.
+    pub fn with_submission(mut self, id: &str) -> Self {
+        if let Value::Object(details) = self.details.as_mut() {
+            details.insert(
+                "submission".into(),
+                json!({ "id": id, "uuid": submission_uuid(id) }),
+            );
+        }
+        self
+    }
 }
+
+/// The UUID of the submission with the global node id `id` (or `id` itself
+/// if it is not one).
+pub fn submission_uuid(id: &str) -> String {
+    Id::parse_node_id(id)
+        .map(|id| id.id.to_string())
+        .unwrap_or_else(|_| id.to_string())
+}
+
+/// Whether a request that failed with `error` is worth retrying.
+pub fn is_transient(error: &GraphQLError) -> bool {
+    match error {
+        GraphQLError::Request(_) | GraphQLError::Middleware(_) => true,
+        GraphQLError::BadStatus(status) => {
+            status.is_server_error()
+                || *status == reqwest::StatusCode::REQUEST_TIMEOUT
+                || *status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        }
+        GraphQLError::Response(errors) => {
+            !errors.is_empty()
+                && errors.iter().all(|error| {
+                    error
+                        .extensions
+                        .as_ref()
+                        .and_then(|extensions| extensions.get("code"))
+                        .and_then(Value::as_str)
+                        == Some(INTERNAL_SERVER_ERROR)
+                })
+        }
+        _ => false,
+    }
+}
+
+const INTERNAL_SERVER_ERROR: &str = "INTERNAL_SERVER_ERROR";
 
 impl From<Error> for Failure {
     fn from(error: Error) -> Self {
@@ -77,6 +132,15 @@ fn extension_str<'a>(extensions: &'a Map<String, Value>, key: &str) -> Option<&'
 /// A platform error, with advice for the codes a contestant can act on.
 impl From<GraphQLError> for Failure {
     fn from(error: GraphQLError) -> Self {
+        let transient = is_transient(&error);
+        let mut failure = Self::from_graphql(error);
+        failure.transient = transient;
+        failure
+    }
+}
+
+impl Failure {
+    fn from_graphql(error: GraphQLError) -> Self {
         let GraphQLError::Response(errors) = &error else {
             return Error::from(error).into();
         };
@@ -97,11 +161,20 @@ impl From<GraphQLError> for Failure {
             return Error::from(error).into();
         };
         let message = first.message.clone();
+        let mut extra = extensions;
+        extra.remove("code");
+        if code == INTERNAL_SERVER_ERROR {
+            return Failure::new(
+                error::system(&message, "The platform failed; try again in a moment."),
+                Some(&code),
+                extra,
+            );
+        }
         let advice = match code.as_str() {
             "SUBMISSION_DEADLINE_PASSED" => {
                 "The competition no longer accepts submissions.".to_string()
             }
-            "SUBMISSION_LIMIT_REACHED" => match extension_str(&extensions, "resetsAt") {
+            "SUBMISSION_LIMIT_REACHED" => match extension_str(&extra, "resetsAt") {
                 Some(resets_at) => format!("Submit again after {resets_at}."),
                 None => "Submit again tomorrow.".to_string(),
             },
@@ -117,8 +190,6 @@ impl From<GraphQLError> for Failure {
             "SUBMISSION_ARTIFACT_EMPTY" => "Artifacts can't be empty files.".to_string(),
             _ => "Check your arguments and try again.".to_string(),
         };
-        let mut extra = extensions;
-        extra.remove("code");
         Failure::new(error::user(&message, &advice), Some(&code), extra)
     }
 }
@@ -253,9 +324,7 @@ impl SubmissionView {
     }
 
     pub fn uuid(&self) -> String {
-        Id::parse_node_id(&self.id)
-            .map(|id| id.id.to_string())
-            .unwrap_or_else(|_| self.id.clone())
+        submission_uuid(&self.id)
     }
 
     pub fn result(&self) -> Option<EvaluationResult> {
@@ -313,9 +382,36 @@ pub async fn get_submission(client: &GraphQLClient, id: &str) -> CommandResult<S
 }
 
 pub const POLL_INTERVAL: Duration = Duration::from_secs(5);
+/// The wait after a poll that failed transiently, doubled after each failure
+/// in a row up to [`POLL_RETRY_MAX_DELAY`].
+const POLL_RETRY_DELAY: Duration = Duration::from_secs(5);
+const POLL_RETRY_MAX_DELAY: Duration = Duration::from_secs(60);
+/// How many polls in a row may fail transiently before the wait gives up.
+const POLL_MAX_FAILURES: u32 = 8;
 
-/// Poll the submission until it is settled.
+/// The wait before retrying after `failures` transient failures in a row.
+fn poll_retry_delay(failures: u32) -> Duration {
+    POLL_RETRY_DELAY
+        .saturating_mul(1 << failures.saturating_sub(1).min(16))
+        .min(POLL_RETRY_MAX_DELAY)
+}
+
+/// Poll the submission until it is settled. A poll that fails transiently is
+/// retried with exponential backoff; any failure names the submission.
 pub async fn wait_until_settled(
+    client: &GraphQLClient,
+    global: &GlobalArgs,
+    submission: SubmissionView,
+    timeout: Option<Duration>,
+    quiet: bool,
+) -> CommandResult<SubmissionView> {
+    let id = submission.id.clone();
+    wait_until_settled_inner(client, global, submission, timeout, quiet)
+        .await
+        .map_err(|failure| failure.with_submission(&id))
+}
+
+async fn wait_until_settled_inner(
     client: &GraphQLClient,
     global: &GlobalArgs,
     mut submission: SubmissionView,
@@ -323,6 +419,7 @@ pub async fn wait_until_settled(
     quiet: bool,
 ) -> CommandResult<SubmissionView> {
     let deadline = timeout.map(|timeout| tokio::time::Instant::now() + timeout);
+    let timed_out = || deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline);
     let pb = if quiet {
         indicatif::ProgressBar::hidden()
     } else {
@@ -337,7 +434,7 @@ pub async fn wait_until_settled(
             "Evaluating submission {}: {status}",
             submission.uuid()
         ));
-        if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+        if timed_out() {
             pb.finish_and_clear();
             return Err(Failure::user(
                 "WAIT_TIMEOUT",
@@ -353,7 +450,29 @@ pub async fn wait_until_settled(
             ));
         }
         tokio::time::sleep(POLL_INTERVAL).await;
-        submission = get_submission(client, &submission.id).await?;
+        let mut failures = 0;
+        submission = loop {
+            match get_submission(client, &submission.id).await {
+                Ok(submission) => break submission,
+                Err(failure)
+                    if failure.transient && failures + 1 < POLL_MAX_FAILURES && !timed_out() =>
+                {
+                    failures += 1;
+                    let delay = poll_retry_delay(failures);
+                    tracing::warn!(
+                        "Checking submission {} failed ({}), retrying in {}s",
+                        submission.uuid(),
+                        failure.error.description(),
+                        delay.as_secs()
+                    );
+                    tokio::time::sleep(delay).await;
+                }
+                Err(failure) => {
+                    pb.finish_and_clear();
+                    return Err(failure);
+                }
+            }
+        };
     }
     pb.finish_and_clear();
     Ok(submission)
@@ -459,6 +578,59 @@ mod tests {
     }
 
     #[test]
+    fn json_failures_say_their_kind_and_submission() {
+        let uuid = "4f65f387-ab84-48a2-91b1-db46b6e72d6d";
+        let id = Id::parse_lenient(uuid, NodeType::Submission)
+            .unwrap()
+            .to_node_id();
+        let failure =
+            Failure::user("WAIT_TIMEOUT", "Not yet", "Wait more.", Map::new()).with_submission(&id);
+        assert_eq!(failure.details["kind"], "user");
+        assert_eq!(failure.details["code"], "WAIT_TIMEOUT");
+        assert_eq!(failure.details["message"], "Not yet");
+        assert_eq!(
+            failure.details["submission"],
+            json!({ "id": id, "uuid": uuid })
+        );
+        assert!(!failure.transient);
+
+        let failure = Failure::from(GraphQLError::BadStatus(reqwest::StatusCode::BAD_GATEWAY));
+        assert_eq!(failure.details["kind"], "system");
+        assert!(failure.transient);
+        assert!(failure.details.get("submission").is_none());
+    }
+
+    #[test]
+    fn internal_server_errors_are_transient_system_failures() {
+        let error: graphql_client::Error = serde_json::from_value(json!({
+            "message": "Internal server error",
+            "extensions": { "code": "INTERNAL_SERVER_ERROR" },
+        }))
+        .unwrap();
+        let failure = Failure::from(GraphQLError::Response(vec![error]));
+        assert!(failure.transient);
+        assert!(!failure.error.is_user());
+        assert_eq!(failure.details["kind"], "system");
+        assert_eq!(failure.details["code"], "INTERNAL_SERVER_ERROR");
+
+        assert!(!is_transient(&GraphQLError::BadStatus(
+            reqwest::StatusCode::FORBIDDEN
+        )));
+        assert!(is_transient(&GraphQLError::BadStatus(
+            reqwest::StatusCode::TOO_MANY_REQUESTS
+        )));
+    }
+
+    #[test]
+    fn polling_backs_off_exponentially() {
+        assert_eq!(poll_retry_delay(1), Duration::from_secs(5));
+        assert_eq!(poll_retry_delay(2), Duration::from_secs(10));
+        assert_eq!(poll_retry_delay(3), Duration::from_secs(20));
+        assert_eq!(poll_retry_delay(5), Duration::from_secs(60));
+        assert_eq!(poll_retry_delay(100), Duration::from_secs(60));
+    }
+
+    #[test]
     fn platform_errors_keep_their_code() {
         let error: graphql_client::Error = serde_json::from_value(json!({
             "message": "The daily limit of 2 submissions is reached until 2026-01-02T00:00:00+00:00",
@@ -474,6 +646,8 @@ mod tests {
         assert_eq!(failure.details["limit"], 2);
         assert_eq!(failure.details["resetsAt"], "2026-01-02T00:00:00+00:00");
         assert!(failure.error.is_user());
+        assert!(!failure.transient);
+        assert_eq!(failure.details["kind"], "user");
         assert!(failure
             .error
             .message()

@@ -32,6 +32,7 @@ class FakePlatform:
     def __init__(self) -> None:
         self.files: Dict[str, bytes] = {}
         self.requests: List[Dict[str, Any]] = []
+        self.gets: List[str] = []
         # Responses to the next GraphQL requests: (HTTP status, JSON body).
         self.responses: List[tuple] = []
         platform = self
@@ -41,6 +42,7 @@ class FakePlatform:
                 pass
 
             def do_GET(self) -> None:
+                platform.gets.append(self.path)
                 body = platform.files.get(self.path.split("?", 1)[0])
                 if body is None:
                     self.send_response(404)
@@ -88,7 +90,10 @@ def platform():
 
 @pytest.fixture(autouse=True)
 def no_retry_delay(monkeypatch):
+    from aqora.competitions import _artifact
+
     monkeypatch.setattr(harness, "RETRY_DELAYS", (0.0, 0.0, 0.0))
+    monkeypatch.setattr(_artifact, "_DOWNLOAD_RETRY_DELAYS", (0.0, 0.0))
 
 
 def environ(platform: FakePlatform, **overrides: str) -> Dict[str, str]:
@@ -263,6 +268,22 @@ def test_read_context(platform):
     assert context.artifacts["circuit"].size == 13
     assert context.metrics == [Metric("fidelity", "float"), Metric("depth", "integer")]
     assert not context.allow_insecure_host
+
+
+def test_read_context_competition_artifacts(platform):
+    assert harness.read_context(environ(platform)).competition_artifacts is None
+    env = environ(
+        platform,
+        AQORA_COMPETITION_ARTIFACTS=json.dumps(
+            [{"name": "circuit", "content_type": "text/plain"}, {"name": "layout"}]
+        ),
+    )
+    assert harness.read_context(env).competition_artifacts == [
+        harness.CompetitionArtifact("circuit", "text/plain"),
+        harness.CompetitionArtifact("layout", None),
+    ]
+    with pytest.raises(SystemExit, match="bad artifact"):
+        harness.read_context(environ(platform, AQORA_COMPETITION_ARTIFACTS='[{"x": 1}]'))
 
 
 def test_read_context_accepts_bare_urls(platform):
@@ -609,6 +630,125 @@ def test_notebook_directory_is_importable(tmp_path):
     assert module.ANSWER == 42
 
 
+def test_outcome_rejected_from_input(tmp_path, platform):
+    source = PLAIN_EVALUATOR.replace(
+        "        circuit: Artifact\n",
+        "        circuit: Artifact\n\n"
+        "        def __post_init__(self):\n"
+        "            if not self.circuit.read_bytes():\n"
+        "                raise Rejected('Empty circuit')\n",
+        1,
+    )
+    outcome = run_functions(tmp_path, platform, source, body=b"")
+    assert outcome == harness.Outcome(accepted=False, message="Empty circuit")
+
+
+def test_input_errors_are_the_evaluators(tmp_path, platform):
+    source = PLAIN_EVALUATOR.replace(
+        "        circuit: Artifact\n",
+        "        circuit: Artifact\n\n"
+        "        def __post_init__(self):\n"
+        "            raise KeyError('oops')\n",
+        1,
+    )
+    with pytest.raises(SystemExit) as error:
+        run_functions(tmp_path, platform, source)
+    assert str(error.value.code).startswith(
+        "Creating the evaluator's `Input` raised KeyError: 'oops' (evaluator.py, line "
+    )
+
+
+def unavailable_artifacts(platform):
+    # Nothing is served at this path: every download attempt fails.
+    return {"circuit": Artifact.from_url("circuit", f"{platform.url}/files/gone.qasm")}
+
+
+@pytest.mark.parametrize(
+    "verify",
+    [
+        # The error propagates.
+        "text = input.circuit.read_text()",
+        # The evaluator turns it into a rejection.
+        "try:\n            text = input.circuit.read_text()\n"
+        "        except Exception:\n            raise Rejected('unreadable')",
+        # Or into an error of its own.
+        "try:\n            text = input.circuit.read_text()\n"
+        "        except OSError as e:\n            raise ValueError('bad file') from None",
+    ],
+)
+def test_download_failure_is_transient(tmp_path, platform, monkeypatch, verify):
+    summary = tmp_path / "summary"
+    monkeypatch.setenv(harness.SUMMARY_FILE_ENV, str(summary))
+    source = PLAIN_EVALUATOR.replace("text = input.circuit.read_text()", verify)
+    evaluator = check(module_of(tmp_path, source))
+    with pytest.raises(SystemExit) as error:
+        harness.evaluate(
+            evaluator, steps=BOTH, artifacts=unavailable_artifacts(platform), metrics=METRICS
+        )
+    assert error.value.code == harness.EXIT_TRANSIENT
+    assert summary.read_text() == (
+        "The submitted file for the artifact `circuit` could not be downloaded: HTTP 404"
+    )
+
+
+def test_artifact_download_is_retried(platform):
+    from aqora.competitions import ArtifactUnavailable
+
+    artifact = unavailable_artifacts(platform)["circuit"]
+    with pytest.raises(ArtifactUnavailable):
+        artifact.read_bytes()
+    assert platform.gets == ["/files/gone.qasm"] * 3
+    assert artifact.unavailable is not None
+    # A file that comes back is downloaded on the next access, once.
+    platform.files["/files/gone.qasm"] = b"OPENQASM 3;"
+    assert artifact.read_bytes() == b"OPENQASM 3;"
+    assert artifact.read_text() == "OPENQASM 3;"
+    assert len(platform.gets) == 4
+
+
+def test_competition_artifacts_drive_the_contract(tmp_path, platform):
+    platform.files["/files/circuit.qasm"] = b"OPENQASM 3;\nh q;\n"
+    notebook = write(tmp_path, PLAIN_EVALUATOR)
+    artifacts = json.loads(environ(platform)["AQORA_SUBMISSION_ARTIFACTS"])
+    # An artifact the competition no longer has is not passed to Input.
+    artifacts["stale"] = {"url": f"{platform.url}/files/stale"}
+    env = environ(
+        platform,
+        AQORA_SUBMISSION_ARTIFACTS=json.dumps(artifacts),
+        AQORA_COMPETITION_ARTIFACTS=json.dumps([{"name": "circuit", "content_type": "text/plain"}]),
+    )
+    outcome, status = harness.run(notebook, env)
+    assert outcome.accepted and status == "PASSED"
+
+
+def test_a_missing_submission_artifact_is_its_own_error(tmp_path, platform):
+    notebook = write(tmp_path, PLAIN_EVALUATOR)
+    env = environ(
+        platform,
+        AQORA_COMPETITION_ARTIFACTS=json.dumps([{"name": "circuit"}, {"name": "layout"}]),
+    )
+    with pytest.raises(SystemExit) as error:
+        harness.run(notebook, env)
+    assert error.value.code == "The submission has no file for the competition's artifact `layout`"
+    assert not platform.requests
+
+
+def test_the_evaluator_is_checked_against_the_competition(tmp_path, platform):
+    notebook = write(tmp_path, PLAIN_EVALUATOR)
+    artifacts = json.loads(environ(platform)["AQORA_SUBMISSION_ARTIFACTS"])
+    artifacts["layout"] = {"url": f"{platform.url}/files/layout"}
+    env = environ(
+        platform,
+        AQORA_SUBMISSION_ARTIFACTS=json.dumps(artifacts),
+        AQORA_COMPETITION_ARTIFACTS=json.dumps([{"name": "circuit"}, {"name": "layout"}]),
+    )
+    with pytest.raises(SystemExit) as error:
+        harness.run(notebook, env)
+    assert error.value.code == (
+        "The evaluator is out of date with the competition: Input has no field `layout`"
+    )
+
+
 # --- Report ------------------------------------------------------------------
 
 
@@ -645,12 +785,52 @@ def test_report_retries_transient_failures(platform):
     assert len(platform.requests) == 3
 
 
-def test_report_gives_up(platform):
+def test_report_gives_up_transiently(platform, tmp_path, monkeypatch, capsys):
+    summary = tmp_path / "summary"
+    monkeypatch.setenv(harness.SUMMARY_FILE_ENV, str(summary))
     platform.responses += [(500, {})] * 4
     context = harness.read_context(environ(platform))
-    with pytest.raises(SystemExit, match="Reporting the evaluation failed: HTTP 500"):
+    with pytest.raises(SystemExit) as error:
         harness.report(context, harness.Outcome(accepted=True))
+    assert error.value.code == harness.EXIT_TRANSIENT == 75
     assert len(platform.requests) == 4
+    message = "Reporting the evaluation failed after 4 attempts: HTTP 500"
+    assert summary.read_text() == message
+    assert message in capsys.readouterr().err
+
+
+def test_report_retries_internal_server_errors(platform):
+    internal = {
+        "data": None,
+        "errors": [{"message": "db down", "extensions": {"code": "INTERNAL_SERVER_ERROR"}}],
+    }
+    platform.responses += [(200, internal), (200, internal)]
+    context = harness.read_context(environ(platform))
+    assert harness.report(context, harness.Outcome(accepted=True)) == "PASSED"
+    assert len(platform.requests) == 3
+
+    platform.responses += [(200, internal)] * 4
+    with pytest.raises(SystemExit) as error:
+        harness.report(context, harness.Outcome(accepted=True))
+    assert error.value.code == harness.EXIT_TRANSIENT
+
+
+def test_exit_transient_without_kubimo(monkeypatch, capsys):
+    monkeypatch.delenv(harness.SUMMARY_FILE_ENV, raising=False)
+    with pytest.raises(SystemExit) as error:
+        harness._exit_transient("storage is down")
+    assert error.value.code == 75
+    assert "storage is down" in capsys.readouterr().err
+
+
+def test_exit_transient_truncates_the_summary(tmp_path, monkeypatch):
+    summary = tmp_path / "summary"
+    monkeypatch.setenv(harness.SUMMARY_FILE_ENV, str(summary))
+    with pytest.raises(SystemExit):
+        harness._exit_transient("é" * 5000)
+    data = summary.read_bytes()
+    assert len(data) <= harness.MAX_SUMMARY_BYTES
+    assert data.decode().endswith("…")
 
 
 def test_report_graphql_errors(platform):
@@ -745,6 +925,50 @@ def test_end_to_end_failure_message(tmp_path, platform):
         "Metrics.depth must be annotated `int`, not `str`"
     )
     assert not platform.requests
+
+
+def test_end_to_end_download_failure_is_transient(tmp_path, platform):
+    # Nothing served at the artifact's URL.
+    notebook = write(tmp_path, PLAIN_EVALUATOR)
+    summary = tmp_path / "summary"
+    env = environ(platform, KUBIMO_SUMMARY_FILE=str(summary))
+    result = run_module(notebook, env, tmp_path)
+    assert result.returncode == 75, result.stderr
+    message = "The submitted file for the artifact `circuit` could not be downloaded: HTTP 404"
+    assert summary.read_text() == message
+    assert message in result.stderr
+    assert not platform.requests
+
+
+ENV_EVALUATOR = """
+    import json, os, subprocess, sys
+    from dataclasses import dataclass
+    from aqora.competitions import Artifact
+
+    @dataclass
+    class Input:
+        circuit: Artifact
+
+    def verify(input: Input):
+        names = ["AQORA_EVALUATION_TOKEN", "AQORA_SUBMISSION_ARTIFACTS", "AQORA_EVALUATION_ID"]
+        child = subprocess.run(
+            [sys.executable, "-c", f"import os, json; print(json.dumps([os.environ.get(n) for n in {names!r}]))"],
+            capture_output=True, text=True, check=True,
+        )
+        return json.dumps({"own": [os.environ.get(n) for n in names], "child": json.loads(child.stdout)})
+"""
+
+
+def test_end_to_end_secrets_leave_the_environment(tmp_path, platform):
+    platform.files["/files/circuit.qasm"] = b"OPENQASM 3;"
+    notebook = write(tmp_path, ENV_EVALUATOR)
+    result = run_module(notebook, environ(platform, AQORA_COMPETITION_METRICS="[]"), tmp_path)
+    assert result.returncode == 0, result.stderr
+    seen = json.loads(platform.variables()["message"])
+    assert seen == {"own": [None] * 3, "child": [None] * 3}
+    # The harness still reported with them.
+    assert platform.variables()["token"] == "secret-token"
+    assert platform.variables()["id"] == "RXZhbHVhdGlvbjox"
 
 
 @pytest.fixture
@@ -963,3 +1187,70 @@ def test_submission_exposes_its_score() -> None:
     assert "score=7.0" in repr(submission)
     submission._data = {"status": "SUBMITTED", "score": None, "evaluations": []}
     assert submission.score is None
+
+
+class _FlakyClient:
+    def __init__(self, failures: int) -> None:
+        self.failures = failures
+        self.puts = 0
+
+    async def s3_put(self, url, body, content_type=None):
+        from aqora import ClientError
+
+        self.puts += 1
+        if self.puts <= self.failures:
+            raise ClientError("connection reset")
+        return "etag"
+
+
+def test_part_uploads_are_retried(monkeypatch):
+    from aqora import ClientError
+    from aqora.competitions import _submit
+
+    monkeypatch.setattr(_submit, "PART_UPLOAD_RETRY_DELAYS", (0.0, 0.0))
+    client = _FlakyClient(failures=2)
+    assert _submit._put_part(client, "http://s3/part0", b"x") == "etag"
+    assert client.puts == 3
+    client = _FlakyClient(failures=3)
+    with pytest.raises(ClientError):
+        _submit._put_part(client, "http://s3/part0", b"x")
+    assert client.puts == 3
+
+
+def test_wait_retries_transient_polling_errors(monkeypatch):
+    from aqora import ClientError
+    from aqora.competitions import _submit
+
+    monkeypatch.setattr(_submit.time, "sleep", lambda _: None)
+    settled = {"status": "SUBMITTED", "evaluations": []}
+    pending = {
+        "status": "SUBMITTED",
+        "evaluations": [{"status": "RUNNING", "latest": True, "createdAt": "x"}],
+    }
+    polls = [pending, ClientError("connection refused"), _submit.SubmissionError(
+        "oops", code="INTERNAL_SERVER_ERROR"
+    ), settled]
+
+    def refresh(self):
+        item = polls.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        self._data = item
+        return self
+
+    monkeypatch.setattr(_submit.Submission, "refresh", refresh)
+    submission = _submit.Submission("S", client=object())  # type: ignore[arg-type]
+    assert submission.wait(poll_interval=0) is None
+    assert not polls
+
+    # A refusal is not retried.
+    polls[:] = [_submit.SubmissionError("no", code="SUBMISSION_NOT_FOUND")]
+    with pytest.raises(_submit.SubmissionError):
+        submission.wait(poll_interval=0)
+
+    # Nor is a platform that stays down.
+    monkeypatch.setattr(_submit, "POLL_MAX_FAILURES", 3)
+    polls[:] = [ClientError("down")] * 3
+    with pytest.raises(ClientError):
+        submission.wait(poll_interval=0)
+    assert not polls

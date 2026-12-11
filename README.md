@@ -80,6 +80,37 @@ Each helper needs its library installed, for example `pip install aqora[obstore]
 Inside a workspace runner no login is needed. Viewer and API-key sessions need
 the `read:storage` scope, and `write:storage` to write.
 
+# Competitions
+
+Submit to a competition from the command line:
+
+```bash
+aqora competition info <slug>                    # artifacts, metrics, deadline, submissions left today
+aqora competition submit <slug> --artifact circuit=out/circuit.qasm --wait
+aqora competition submissions <slug>             # your submissions and their results
+aqora competition status <submission-id> --wait  # one submission's evaluation
+```
+
+Every command takes `--json`. A JSON error carries a `message`, a `kind`
+(`user`: something to fix on your side; `system`: the platform or the network
+failed), the platform's `code` when it gave one, and, once the submission was
+created, `submission` (`id`, `uuid`).
+
+Or from Python:
+
+```python
+from aqora.competitions import submit
+
+submission = submit("<slug>", circuit="out/circuit.qasm", wait=True)
+print(submission.evaluation, submission.score)
+```
+
+Hosts write an evaluator notebook, which the platform runs on each submission
+with `python -m aqora.competitions.evaluate` (see its docstring for the
+contract: `Input`, `Metrics`, `verify`, `profile`). An evaluator must never
+execute submitted code (no `exec`, `import`, `pickle.load` or running of
+submitted files): it reads, parses and measures them only.
+
 # Contributing
 
 We strongly recommend you to install a stable Rust toolchain using [Rustup](https://rustup.rs/), and a
