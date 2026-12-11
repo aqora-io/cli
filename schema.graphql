@@ -721,6 +721,19 @@ type Competition implements ForumOwner & Subscribable & Node & Taggable & Reward
 	score, if it counts.
 	"""
 	juryWeight: Float
+	"""
+	The largest file a submission can contain, in bytes.
+	"""
+	maxArtifactSize: Int!
+	"""
+	How long an evaluation may run, environment setup included.
+	"""
+	evaluationTimeoutSecs: Int!
+	"""
+	How many times an evaluation runs before an infrastructure failure is
+	final.
+	"""
+	maxEvaluationAttempts: Int!
 	id: ID!
 	forumOwnerKind: ForumOwnerKind!
 	description: String
@@ -738,9 +751,9 @@ type Competition implements ForumOwner & Subscribable & Node & Taggable & Reward
 	"""
 	metrics: [CompetitionMetric!]!
 	"""
-	Whether the competition has a submission, drafts included: from then on
-	its artifacts and metrics can no longer be added, removed or renamed,
-	nor its metrics change kind.
+	Whether the competition has a submitted submission: from then on its
+	artifacts and metrics can no longer be added, removed or renamed, nor
+	its metrics change kind.
 	"""
 	submissionSpecLocked: Boolean!
 	"""
@@ -1007,25 +1020,12 @@ type CompetitionMetric {
 	"""
 	name: String!
 	kind: CompetitionMetricKind!
-	direction: CompetitionMetricDirection!
 	description: String
 	"""
 	The metric's weight in a submission's score, if it counts.
 	"""
 	weight: Float
 	order: Int!
-}
-
-"""
-Which way a metric ranks submissions on the leaderboard.
-"""
-enum CompetitionMetricDirection {
-	HIGHER_IS_BETTER
-	LOWER_IS_BETTER
-	"""
-	The metric is informative and doesn't rank submissions.
-	"""
-	NONE
 }
 
 input CompetitionMetricInput {
@@ -1036,7 +1036,6 @@ input CompetitionMetricInput {
 	"""
 	name: String!
 	kind: CompetitionMetricKind!
-	direction: CompetitionMetricDirection! = NONE
 	description: String
 	"""
 	The metric's weight in a submission's score (see
@@ -1945,6 +1944,12 @@ type Evaluation implements Node {
 	it. Only the competitor, the host and the jury can read it.
 	"""
 	message: String
+	"""
+	Why the evaluation failed or was retried (the evaluator's traceback,
+	say), which may reveal what the evaluator checks: only the host and
+	the jury can read it.
+	"""
+	details: String
 }
 
 enum EvaluationKind {
@@ -4208,7 +4213,8 @@ enum SubmissionOrder {
 	"""
 	NEWEST
 	"""
-	Highest score first, then the earliest; those without a score last.
+	Highest score first, then the earliest submitted; those without a
+	score last.
 	"""
 	SCORE
 }
@@ -4586,15 +4592,28 @@ input UpdateCompetitionSubmissionSettingsInput {
 	"""
 	juryWeight: Float
 	"""
+	The largest file a submission can contain, in bytes.
+	"""
+	maxArtifactSize: Int
+	"""
+	How long an evaluation may run, environment setup included.
+	"""
+	evaluationTimeoutSecs: Int
+	"""
+	How many times an evaluation runs before an infrastructure failure
+	is final.
+	"""
+	maxEvaluationAttempts: Int
+	"""
 	Replaces the artifacts, in order. Artifacts are matched by name.
-	Once the competition has a submission (see
+	Once the competition has a submitted submission (see
 	`Competition.submissionSpecLocked`), artifacts can no longer be added,
 	removed or renamed.
 	"""
 	artifacts: [CompetitionArtifactInput!]
 	"""
 	Replaces the metrics, in order. Metrics are matched by name. Once the
-	competition has a submission, metrics can no longer be added, removed,
+	competition has a submitted submission, metrics can no longer be added, removed,
 	renamed or change kind.
 	"""
 	metrics: [CompetitionMetricInput!]

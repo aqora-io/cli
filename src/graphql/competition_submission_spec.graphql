@@ -5,6 +5,7 @@ query CompetitionSubmissionSpec($slug: String!) {
     title
     submissionDeadline
     maxSubmissionsPerDay
+    maxArtifactSize
     artifacts {
       name
       contentType
@@ -13,7 +14,7 @@ query CompetitionSubmissionSpec($slug: String!) {
     metrics {
       name
       kind
-      direction
+      weight
       description
     }
     viewerCompetitor {

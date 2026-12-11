@@ -32,6 +32,7 @@ pub async fn info(args: Info, global: GlobalArgs) -> CommandResult {
             "submissionDeadline": competition.submission_deadline,
             "deadlinePassed": deadline_passed(competition.submission_deadline),
             "maxSubmissionsPerDay": competition.max_submissions_per_day,
+            "maxArtifactSize": competition.max_artifact_size,
             "artifacts": competition.artifacts,
             "metrics": competition.metrics,
             "competitor": competition.viewer_competitor.as_ref().map(|competitor| json!({
@@ -70,6 +71,10 @@ pub async fn info(args: Info, global: GlobalArgs) -> CommandResult {
             None => println!("Daily limit: none"),
         },
     }
+    println!(
+        "Largest file: {} MiB",
+        competition.max_artifact_size / (1024 * 1024)
+    );
 
     println!();
     if competition.artifacts.is_empty() {
@@ -94,12 +99,15 @@ pub async fn info(args: Info, global: GlobalArgs) -> CommandResult {
     } else {
         println!("Metrics:");
         let mut table = global.table();
-        table.set_header(vec!["Name", "Kind", "Ranking", "Description"]);
+        table.set_header(vec!["Name", "Kind", "Weight", "Description"]);
         for metric in &competition.metrics {
             table.add_row(vec![
                 metric.name.clone(),
                 enum_text(&metric.kind),
-                enum_text(&metric.direction),
+                metric
+                    .weight
+                    .map(|weight| weight.to_string())
+                    .unwrap_or_else(|| "-".into()),
                 metric.description.clone().unwrap_or_default(),
             ]);
         }
