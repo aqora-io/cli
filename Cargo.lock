@@ -139,7 +139,7 @@ dependencies = [
 
 [[package]]
 name = "aqora"
-version = "0.39.0"
+version = "0.40.0"
 dependencies = [
  "aqora-client",
  "aqora-data-utils",
@@ -157,6 +157,7 @@ dependencies = [
  "dunce",
  "fs4",
  "futures",
+ "git2",
  "graphql_client",
  "hostname",
  "human-errors",
@@ -198,7 +199,7 @@ dependencies = [
 
 [[package]]
 name = "aqora-archiver"
-version = "0.39.0"
+version = "0.40.0"
 dependencies = [
  "crc32fast",
  "flate2",
@@ -219,7 +220,7 @@ dependencies = [
 
 [[package]]
 name = "aqora-client"
-version = "0.39.0"
+version = "0.40.0"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -251,7 +252,7 @@ dependencies = [
 
 [[package]]
 name = "aqora-data-utils"
-version = "0.39.0"
+version = "0.40.0"
 dependencies = [
  "aqora-client",
  "arrow",
@@ -300,7 +301,7 @@ dependencies = [
 
 [[package]]
 name = "aqora-template"
-version = "0.39.0"
+version = "0.40.0"
 dependencies = [
  "derive_builder",
  "handlebars",
@@ -2163,6 +2164,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "07e28edb80900c19c28f1072f2e8aeca7fa06b23cd4169cefe1af5aa3260783f"
 
 [[package]]
+name = "git2"
+version = "0.19.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b903b73e45dc0c6c596f2d37eccece7c1c8bb6e4407b001096387c63d0d93724"
+dependencies = [
+ "bitflags",
+ "libc",
+ "libgit2-sys",
+ "log",
+ "url",
+]
+
+[[package]]
 name = "glob"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3013,6 +3027,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c19937216e9d3aa9956d9bb8dfc0b0c8beb6058fc4f7a4dc4d850edf86a237d6"
 
 [[package]]
+name = "libgit2-sys"
+version = "0.17.0+1.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10472326a8a6477c3c20a64547b0059e4b0d086869eee31e6d7da728a8eb7224"
+dependencies = [
+ "cc",
+ "libc",
+ "libz-sys",
+ "pkg-config",
+]
+
+[[package]]
 name = "libloading"
 version = "0.8.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3056,6 +3082,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "902bc563b5d65ad9bba616b490842ef0651066a1a1dc3ce1087113ffcb873c8d"
 dependencies = [
  "zlib-rs",
+]
+
+[[package]]
+name = "libz-sys"
+version = "1.1.33"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fee3f59f4321dab0c78d828942e7aa09d0bd8ad6e78a501977e6bf3d02938045"
+dependencies = [
+ "cc",
+ "libc",
+ "pkg-config",
+ "vcpkg",
 ]
 
 [[package]]
@@ -3756,6 +3794,7 @@ version = "0.28.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "972720a441c91fd9c49f212a1d2d74c6e3803b231ebc8d66c51efbd7ccab11c8"
 dependencies = [
+ "python3-dll-a",
  "target-lexicon",
 ]
 
@@ -3792,6 +3831,15 @@ dependencies = [
  "pyo3-build-config",
  "quote",
  "syn 2.0.100",
+]
+
+[[package]]
+name = "python3-dll-a"
+version = "0.2.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d80ba7540edb18890d444c5aa8e1f1f99b1bdf26fb26ae383135325f4a36042b"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

@@ -1,4 +1,5 @@
 use std::ffi::OsString;
+use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use clap::Parser;
@@ -16,12 +17,14 @@ pub(crate) fn tokio_runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 
-pub fn run<I, T>(args: I) -> u8
+pub fn run<I, T>(args: I, program_path: impl Into<PathBuf>) -> u8
 where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
-    let cli = Cli::parse_from(args);
+    let mut cli = Cli::parse_from(args);
+
+    cli.global.program_path = program_path.into();
 
     let tokio = tokio_runtime();
     pyo3_async_runtimes::tokio::init_with_runtime(tokio).unwrap();

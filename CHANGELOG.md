@@ -2,6 +2,17 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v0.40.0 - 2026-12-09
+#### Features
+- git credential and setup - (65731f7) - Antoine Chauvin
+#### Bug Fixes
+- (**client**) surface GraphQL errors returned alongside partial data - (ba251d6) - Julian Popescu
+- fix suspend deadlock - (3e877da) - Julian Popescu
+#### Continuous Integration
+- fix linux x86 build - (ff0880f) - Antoine Chauvin
+
+- - -
+
 ## v0.39.0 - 2026-11-03
 #### Features
 - (**provider**) cancel provider jobs - (e90e30b) - Benjamin Lefebvre

@@ -3,7 +3,7 @@ resolver = "2"
 members = ["archiver", "template", "data-utils", "client"]
 
 [workspace.package]
-version = "0.39.0"
+version = "0.40.0"
 license = "MIT"
 
 [package]
@@ -23,7 +23,12 @@ name = "aqora"
 
 [features]
 default = []
-extension-module = ["pyo3/extension-module", "pyo3/abi3-py310", "pyo3/abi3"]
+extension-module = [
+    "pyo3/extension-module",
+    "pyo3/abi3-py310",
+    "pyo3/abi3",
+    "pyo3/generate-import-lib",
+]
 
 [dependencies]
 aqora-client = { path = "client" }
@@ -50,24 +55,24 @@ owo-colors = { version = "4.0", features = ["supports-colors"] }
 passterm = "2.0"
 pyo3 = { version = "0.28", features = ["serde", "chrono"] }
 pyo3-async-runtimes = { version = "0.28", features = [
-  "attributes",
-  "tokio-runtime",
+    "attributes",
+    "tokio-runtime",
 ] }
 qio = { git = "https://github.com/aqora-io/qio-rs", rev = "492b2c3c5e4565a319d29c6e184036540f753938" }
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = [
-  "stream",
-  "rustls-tls",
+    "stream",
+    "rustls-tls",
 ] }
 sentry = { version = "0.38", default-features = false, features = [
-  "backtrace",
-  "contexts",
-  "debug-images",
-  "panic",
-  "reqwest",
-  "rustls",
-  "tower",
-  "tracing",
+    "backtrace",
+    "contexts",
+    "debug-images",
+    "panic",
+    "reqwest",
+    "rustls",
+    "tower",
+    "tracing",
 ] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
@@ -76,14 +81,14 @@ supports-color = "3.0"
 tempfile = "3.9"
 thiserror = "1.0"
 tokio = { version = "1", features = [
-  "macros",
-  "rt",
-  "rt-multi-thread",
-  "sync",
-  "signal",
-  "fs",
-  "process",
-  "io-util",
+    "macros",
+    "rt",
+    "rt-multi-thread",
+    "sync",
+    "signal",
+    "fs",
+    "process",
+    "io-util",
 ] }
 tokio-util = { version = "0.7", features = ["io", "rt"] }
 tracing = "0.1"
@@ -91,6 +96,7 @@ tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
 url = { version = "2.5", features = ["serde"] }
 uuid = "1.7"
+git2 = { version = "0.19.0", default-features = false }
 which = "6.0"
 ring = "0.17.14"
 qrcode = { version = "0.14.1", default-features = false }

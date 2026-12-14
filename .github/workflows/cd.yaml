@@ -18,16 +18,23 @@ env:
 
 jobs:
   linux:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.target.runner || 'ubuntu-latest' }}
     strategy:
       matrix:
-        target: [x86_64, x86, aarch64] # armv7, s390x, ppc64le
+        target:
+          - arch: x86_64
+          - arch: x86
+            runner: ubuntu-24.04
+          - arch: aarch64
+          # - arch: armv7
+          # - arch: s390x
+          # - arch: ppc64le
     steps:
       - uses: actions/checkout@v4
       - name: Build wheels
         uses: PyO3/maturin-action@v1
         with:
-          target: ${{ matrix.target }}
+          target: ${{ matrix.target.arch }}
           args: --release --out dist -i python3.10
           sccache: "true"
           manylinux: auto
@@ -38,7 +45,7 @@ jobs:
       - name: Upload wheels
         uses: actions/upload-artifact@v4
         with:
-          name: wheels-ubuntu-${{ matrix.target }}
+          name: wheels-ubuntu-${{ matrix.target.arch }}
           path: dist
 
   windows:
