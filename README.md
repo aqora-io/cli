@@ -96,6 +96,12 @@ Every command takes `--json`. A JSON error carries a `message`, a `kind`
 failed), the platform's `code` when it gave one, and, once the submission was
 created, `submission` (`id`, `uuid`).
 
+A submission's `result` says where it stands: its `status` (`DRAFT`,
+`SUBMITTED`, `QUEUED`, `RUNNING`, `ACCEPTED`, `REJECTED`, `ERROR` or
+`DISQUALIFIED`), whether it is `settled` (not queued or running), the `kind`,
+`message` and `attempt` of the evaluation it comes from, and the `metrics`
+measured last. `--wait` returns once the submission is settled.
+
 Or from Python:
 
 ```python

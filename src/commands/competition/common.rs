@@ -234,71 +234,56 @@ pub struct SubmissionArtifactView {
     pub uploaded: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct EvaluationView {
-    pub id: String,
-    pub kind: String,
-    pub status: String,
-    pub message: Option<String>,
-    pub metrics: Option<Value>,
-    pub latest: bool,
-    pub attempt: i64,
-    pub created_at: DateTime,
-    pub started_at: Option<DateTime>,
-    pub finished_at: Option<DateTime>,
-}
-
-/// Where the evaluation of a submission stands: its current evaluation's
-/// status and message, and the metrics measured last.
-#[derive(Debug, Clone, Serialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
+/// Where a submission stands, as the platform's `Submission.result`: its
+/// status (`DRAFT`, `SUBMITTED`, `QUEUED`, `RUNNING`, `ACCEPTED`,
+/// `REJECTED`, `ERROR` or `DISQUALIFIED`), whether it won't change on its
+/// own, the kind, message and attempt of the evaluation it comes from, and
+/// the metrics measured last.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", from = "SubmissionResultFields")]
 pub struct EvaluationResult {
     pub status: String,
-    pub kind: String,
+    pub settled: bool,
+    pub kind: Option<String>,
     pub message: Option<String>,
+    pub attempt: Option<i64>,
     pub metrics: Option<Value>,
 }
 
-const PENDING: [&str; 2] = ["QUEUED", "RUNNING"];
+/// `Submission.result` as selected by the `SubmissionFields` fragments.
+#[derive(Deserialize)]
+struct SubmissionResultFields {
+    status: String,
+    settled: bool,
+    metrics: Option<Value>,
+    evaluation: Option<CurrentEvaluationFields>,
+}
 
-impl EvaluationResult {
-    pub fn from_evaluations(evaluations: &[EvaluationView]) -> Option<Self> {
-        let mut current: Vec<&EvaluationView> = evaluations.iter().filter(|e| e.latest).collect();
-        if current.is_empty() {
-            current = evaluations.iter().collect();
+#[derive(Deserialize)]
+struct CurrentEvaluationFields {
+    kind: String,
+    message: Option<String>,
+    attempt: i64,
+}
+
+impl From<SubmissionResultFields> for EvaluationResult {
+    fn from(result: SubmissionResultFields) -> Self {
+        let (kind, message, attempt) = match result.evaluation {
+            Some(evaluation) => (
+                Some(evaluation.kind),
+                evaluation.message,
+                Some(evaluation.attempt),
+            ),
+            None => (None, None, None),
+        };
+        Self {
+            status: result.status,
+            settled: result.settled,
+            kind,
+            message,
+            attempt,
+            metrics: result.metrics,
         }
-        current.sort_by_key(|e| e.created_at);
-        let pending: Vec<_> = current
-            .iter()
-            .filter(|e| PENDING.contains(&e.status.as_str()))
-            .collect();
-        let failed: Vec<_> = current
-            .iter()
-            .filter(|e| matches!(e.status.as_str(), "REJECTED" | "ERROR"))
-            .collect();
-        let head = pending
-            .last()
-            .or(failed.last())
-            .copied()
-            .or(current.last())?;
-        let metrics = head.metrics.clone().or_else(|| {
-            current
-                .iter()
-                .rev()
-                .find(|e| e.status == "PASSED" && e.metrics.is_some())
-                .and_then(|e| e.metrics.clone())
-        });
-        Some(Self {
-            status: head.status.clone(),
-            kind: head.kind.clone(),
-            message: head.message.clone(),
-            metrics,
-        })
-    }
-
-    pub fn settled(&self) -> bool {
-        !PENDING.contains(&self.status.as_str())
     }
 }
 
@@ -318,7 +303,7 @@ pub struct SubmissionView {
     #[serde(default)]
     pub public_score: Option<f64>,
     pub artifacts: Vec<SubmissionArtifactView>,
-    pub evaluations: Vec<EvaluationView>,
+    pub result: EvaluationResult,
 }
 
 impl SubmissionView {
@@ -331,13 +316,10 @@ impl SubmissionView {
         submission_uuid(&self.id)
     }
 
-    pub fn result(&self) -> Option<EvaluationResult> {
-        EvaluationResult::from_evaluations(&self.evaluations)
-    }
-
-    /// Submitted, and no evaluation is queued or running.
+    /// Submitted, and its result won't change on its own (no evaluation is
+    /// queued or running).
     pub fn settled(&self) -> bool {
-        self.status == "SUBMITTED" && self.result().is_none_or(|result| result.settled())
+        self.status == "SUBMITTED" && self.result.settled
     }
 
     pub fn to_json(&self) -> Value {
@@ -350,9 +332,8 @@ impl SubmissionView {
             "score": self.score,
             "publicScore": self.public_score,
             "settled": self.settled(),
-            "result": self.result(),
+            "result": self.result,
             "artifacts": self.artifacts,
-            "evaluations": self.evaluations,
         })
     }
 }
@@ -431,10 +412,7 @@ async fn wait_until_settled_inner(
         global.spinner()
     };
     while !submission.settled() {
-        let status = submission
-            .result()
-            .map(|result| result.status.to_lowercase())
-            .unwrap_or_else(|| submission.status.to_lowercase());
+        let status = submission.result.status.to_lowercase();
         pb.set_message(format!(
             "Evaluating submission {}: {status}",
             submission.uuid()
@@ -495,15 +473,12 @@ fn compact(value: &Value) -> String {
 }
 
 pub fn result_cells(submission: &SubmissionView) -> (String, String, String) {
-    match submission.result() {
-        Some(result) => (
-            result.status.to_lowercase(),
-            result.metrics.as_ref().map(compact).unwrap_or_default(),
-            result.message.unwrap_or_default(),
-        ),
-        None if submission.status == "DRAFT" => ("draft".into(), String::new(), String::new()),
-        None => ("submitted".into(), String::new(), String::new()),
-    }
+    let result = &submission.result;
+    (
+        result.status.to_lowercase(),
+        result.metrics.as_ref().map(compact).unwrap_or_default(),
+        result.message.clone().unwrap_or_default(),
+    )
 }
 
 /// A human summary of a submission.
@@ -545,47 +520,86 @@ pub fn deadline_passed(deadline: Option<DateTime>) -> bool {
 mod tests {
     use super::*;
 
-    fn evaluation(
-        kind: &str,
-        status: &str,
-        latest: bool,
-        day: u32,
-        metrics: Option<Value>,
-    ) -> EvaluationView {
-        EvaluationView {
-            id: format!("{kind}{day}"),
-            kind: kind.into(),
-            status: status.into(),
-            message: None,
-            metrics,
-            latest,
-            attempt: 0,
-            created_at: format!("2026-01-{day:02}T00:00:00Z").parse().unwrap(),
-            started_at: None,
-            finished_at: None,
-        }
+    fn submission(result: Value) -> SubmissionView {
+        serde_json::from_value(json!({
+            "id": "S",
+            "status": "SUBMITTED",
+            "createdAt": "2026-01-01T00:00:00Z",
+            "submittedAt": "2026-01-01T00:00:00Z",
+            "artifacts": [],
+            "result": result,
+        }))
+        .unwrap()
     }
 
     #[test]
-    fn result_of_evaluations() {
-        assert_eq!(EvaluationResult::from_evaluations(&[]), None);
+    fn result_comes_from_the_platform() {
+        let accepted = submission(json!({
+            "status": "ACCEPTED",
+            "settled": true,
+            "metrics": {"depth": 3},
+            "evaluation": {"kind": "MEASURE", "message": "ok", "attempt": 1},
+        }));
+        assert_eq!(
+            accepted.result,
+            EvaluationResult {
+                status: "ACCEPTED".into(),
+                settled: true,
+                kind: Some("MEASURE".into()),
+                message: Some("ok".into()),
+                attempt: Some(1),
+                metrics: Some(json!({"depth": 3})),
+            }
+        );
+        assert!(accepted.settled());
+        assert_eq!(
+            result_cells(&accepted),
+            ("accepted".into(), "depth=3".into(), "ok".into())
+        );
+        let output = accepted.to_json();
+        assert_eq!(output["settled"], true);
+        assert_eq!(
+            output["result"],
+            json!({
+                "status": "ACCEPTED",
+                "settled": true,
+                "kind": "MEASURE",
+                "message": "ok",
+                "attempt": 1,
+                "metrics": {"depth": 3},
+            })
+        );
 
-        let verified = evaluation("VERIFIER", "PASSED", true, 2, Some(json!({"depth": 3})));
-        let result = EvaluationResult::from_evaluations(std::slice::from_ref(&verified)).unwrap();
-        assert_eq!(result.status, "PASSED");
-        assert_eq!(result.metrics, Some(json!({"depth": 3})));
-        assert!(result.settled());
+        let running = submission(json!({
+            "status": "RUNNING",
+            "settled": false,
+            "metrics": null,
+            "evaluation": {"kind": "VERIFIER", "message": null, "attempt": 0},
+        }));
+        assert!(!running.settled());
 
-        let errored_retry = evaluation("VERIFIER", "ERROR", false, 1, None);
-        let result =
-            EvaluationResult::from_evaluations(&[errored_retry, verified.clone()]).unwrap();
-        assert_eq!(result.status, "PASSED");
+        let unevaluated = submission(json!({
+            "status": "SUBMITTED",
+            "settled": true,
+            "metrics": null,
+            "evaluation": null,
+        }));
+        assert!(unevaluated.settled());
+        assert_eq!(unevaluated.result.kind, None);
+        assert_eq!(unevaluated.result.attempt, None);
+        assert_eq!(
+            result_cells(&unevaluated),
+            ("submitted".into(), String::new(), String::new())
+        );
 
-        let remeasuring = evaluation("MEASURE", "RUNNING", true, 3, None);
-        let result = EvaluationResult::from_evaluations(&[verified, remeasuring]).unwrap();
-        assert_eq!(result.status, "RUNNING");
-        assert!(!result.settled());
-        assert_eq!(result.metrics, Some(json!({"depth": 3})));
+        let mut draft = submission(json!({
+            "status": "DRAFT",
+            "settled": true,
+            "metrics": null,
+            "evaluation": null,
+        }));
+        draft.status = "DRAFT".into();
+        assert!(!draft.settled());
     }
 
     #[test]

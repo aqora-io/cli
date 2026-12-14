@@ -4207,6 +4207,11 @@ type Submission implements Node {
 	"""
 	measurement: Evaluation
 	"""
+	Where the submission stands, from its current verification and
+	measurement: what to show as its status.
+	"""
+	result: SubmissionResult!
+	"""
 	The weighted sum of the competition's weighted metrics and of the
 	jury's mean score (out of 100), see `CompetitionMetric.weight` and
 	`Competition.juryWeight`; higher is better. None until all of them
@@ -4323,6 +4328,66 @@ type SubmissionQuota {
 	any does.
 	"""
 	resetsAt: DateTime
+}
+
+"""
+Where a submission stands.
+"""
+type SubmissionResult {
+	status: SubmissionResultStatus!
+	"""
+	Whether its status won't change on its own (it isn't queued or being
+	evaluated, or it is disqualified), e.g. to stop waiting for it.
+	"""
+	settled: Boolean!
+	"""
+	The current evaluation the status comes from: the running, else the
+	queued, else the rejecting, else the failed one, else the latest
+	measurement or verification. Its `message` is what the evaluator
+	said, its `attempt` how many times it was retried.
+	"""
+	evaluation: Evaluation
+	"""
+	The metrics of its latest measurement, as `Evaluation.metrics`.
+	"""
+	metrics: JSON
+}
+
+enum SubmissionResultStatus {
+	"""
+	Not submitted yet.
+	"""
+	DRAFT
+	"""
+	Submitted, but not evaluated: the competition has no evaluator, or
+	its evaluation isn't queued yet.
+	"""
+	SUBMITTED
+	"""
+	Its evaluation waits to run.
+	"""
+	QUEUED
+	"""
+	It is being evaluated.
+	"""
+	RUNNING
+	"""
+	The evaluator accepted it (and measured it, when the competition has
+	metrics).
+	"""
+	ACCEPTED
+	"""
+	The evaluator rejected it.
+	"""
+	REJECTED
+	"""
+	Its evaluation couldn't run to completion.
+	"""
+	ERROR
+	"""
+	The host took it off the leaderboard, whatever its evaluation.
+	"""
+	DISQUALIFIED
 }
 
 """

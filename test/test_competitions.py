@@ -1024,35 +1024,49 @@ def test_marimo_exception_points_at_the_notebook(tmp_path, platform, marimo):
 # --- Submission results ------------------------------------------------------
 
 
-def test_evaluation_result_from_evaluations():
-    assert EvaluationResult.from_evaluations([]) is None
-    verified = {
-        "kind": "VERIFIER",
-        "status": "PASSED",
-        "message": "ok",
-        "metrics": {"depth": 3},
-        "latest": True,
-        "createdAt": "2026-01-01T00:00:00Z",
-    }
-    result = EvaluationResult.from_evaluations([verified])
-    assert result == EvaluationResult("PASSED", "ok", {"depth": 3}, "VERIFIER")
+def _result(status, settled=True, metrics=None, evaluation=None):
+    return {"status": status, "settled": settled, "metrics": metrics, "evaluation": evaluation}
+
+
+def test_evaluation_result_from_result():
+    result = EvaluationResult.from_result(
+        _result(
+            "ACCEPTED",
+            metrics={"depth": 3},
+            evaluation={"kind": "MEASURE", "message": "ok", "attempt": 1},
+        )
+    )
+    assert result == EvaluationResult("ACCEPTED", "ok", {"depth": 3}, "MEASURE", 1, True)
     assert result.settled
 
-    remeasuring = {
-        "kind": "MEASURE",
-        "status": "RUNNING",
-        "message": None,
-        "metrics": None,
-        "latest": True,
-        "createdAt": "2026-01-02T00:00:00Z",
-    }
-    result = EvaluationResult.from_evaluations([verified, remeasuring])
+    running = {"kind": "VERIFIER", "message": None, "attempt": 0}
+    result = EvaluationResult.from_result(_result("RUNNING", settled=False, evaluation=running))
     assert result.status == "RUNNING" and not result.settled
-    assert result.metrics == {"depth": 3}
+    assert result.kind == "VERIFIER" and result.attempt == 0
 
-    errored_retry = dict(verified, status="ERROR", latest=False, createdAt="2025-12-31T00:00:00Z")
-    result = EvaluationResult.from_evaluations([errored_retry, verified])
-    assert result.status == "PASSED"
+    result = EvaluationResult.from_result(_result("SUBMITTED"))
+    assert result == EvaluationResult("SUBMITTED", settled=True)
+    assert result.kind is None and result.message is None and result.attempt is None
+
+    # The platform's `settled` wins; without it, only queued and running aren't.
+    assert EvaluationResult.from_result(_result("DISQUALIFIED")).settled
+    assert not EvaluationResult("QUEUED").settled
+    assert EvaluationResult("ERROR").settled
+
+
+def test_submission_settles_once_submitted_and_its_result_settled() -> None:
+    from aqora.competitions import Submission
+
+    submission = Submission("S", client=object())  # type: ignore[arg-type]
+    submission._data = {"status": "DRAFT", "result": _result("DRAFT")}
+    assert not submission.settled
+    submission._data = {"status": "SUBMITTED", "result": _result("QUEUED", settled=False)}
+    assert not submission.settled
+    assert submission.evaluation == EvaluationResult("QUEUED", settled=False)
+    rejecting = {"kind": "VERIFIER", "message": "too deep", "attempt": 0}
+    submission._data = {"status": "SUBMITTED", "result": _result("REJECTED", evaluation=rejecting)}
+    assert submission.settled
+    assert submission.evaluation.message == "too deep"
 
 
 def test_submit_validates_artifacts_before_creating(monkeypatch, tmp_path):
@@ -1111,7 +1125,13 @@ def test_submit_uploads_parts_and_submits(monkeypatch):
         if "completeSubmissionArtifact" in query:
             return {"completeSubmissionArtifact": {"id": "A"}}
         if "submitSubmission" in query:
-            return {"submitSubmission": {"id": "S", "status": "SUBMITTED", "evaluations": []}}
+            return {
+                "submitSubmission": {
+                    "id": "S",
+                    "status": "SUBMITTED",
+                    "result": _result("SUBMITTED"),
+                }
+            }
         raise AssertionError(query)
 
     class FakeClient:
@@ -1191,10 +1211,10 @@ def test_submission_exposes_its_score() -> None:
     from aqora.competitions import Submission
 
     submission = Submission("U3VibWlzc2lvbjox", client=object())  # type: ignore[arg-type]
-    submission._data = {"status": "SUBMITTED", "score": 7, "evaluations": []}
+    submission._data = {"status": "SUBMITTED", "score": 7, "result": _result("ACCEPTED")}
     assert submission.score == 7.0
     assert "score=7.0" in repr(submission)
-    submission._data = {"status": "SUBMITTED", "score": None, "evaluations": []}
+    submission._data = {"status": "SUBMITTED", "score": None, "result": _result("ACCEPTED")}
     assert submission.score is None
 
 
@@ -1231,11 +1251,8 @@ def test_wait_retries_transient_polling_errors(monkeypatch):
     from aqora.competitions import _submit
 
     monkeypatch.setattr(_submit.time, "sleep", lambda _: None)
-    settled = {"status": "SUBMITTED", "evaluations": []}
-    pending = {
-        "status": "SUBMITTED",
-        "evaluations": [{"status": "RUNNING", "latest": True, "createdAt": "x"}],
-    }
+    settled = {"status": "SUBMITTED", "result": _result("ACCEPTED", metrics={"depth": 3})}
+    pending = {"status": "SUBMITTED", "result": _result("RUNNING", settled=False)}
     polls = [pending, ClientError("connection refused"), _submit.SubmissionError(
         "oops", code="INTERNAL_SERVER_ERROR"
     ), settled]
@@ -1249,7 +1266,9 @@ def test_wait_retries_transient_polling_errors(monkeypatch):
 
     monkeypatch.setattr(_submit.Submission, "refresh", refresh)
     submission = _submit.Submission("S", client=object())  # type: ignore[arg-type]
-    assert submission.wait(poll_interval=0) is None
+    assert submission.wait(poll_interval=0) == EvaluationResult(
+        "ACCEPTED", metrics={"depth": 3}, settled=True
+    )
     assert not polls
 
     # A refusal is not retried.

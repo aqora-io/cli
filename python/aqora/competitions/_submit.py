@@ -6,7 +6,7 @@ import dataclasses
 import os
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Union
+from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional, Union
 
 from ._artifact import Artifact
 
@@ -25,19 +25,6 @@ ArtifactSource = Union[str, "os.PathLike[str]", bytes, bytearray, memoryview, Ar
 # S3 requires every part but the last to be at least 5 MiB.
 PART_SIZE = 10 * 1024 * 1024
 
-_EVALUATION_FIELDS = """
-  id
-  kind
-  status
-  message
-  metrics
-  latest
-  attempt
-  createdAt
-  startedAt
-  finishedAt
-"""
-
 SUBMISSION_FIELDS = f"""
 fragment SubmissionFields on Submission {{
   id
@@ -55,8 +42,15 @@ fragment SubmissionFields on Submission {{
     size
     uploaded
   }}
-  evaluations {{
-{_EVALUATION_FIELDS}
+  result {{
+    status
+    settled
+    metrics
+    evaluation {{
+      kind
+      message
+      attempt
+    }}
   }}
 }}
 """
@@ -208,43 +202,43 @@ def _is_transient(error: BaseException) -> bool:
 
 @dataclasses.dataclass(frozen=True)
 class EvaluationResult:
-    """Where the evaluation of a submission stands.
+    """Where a submission stands, as the platform's `Submission.result`.
 
-    `status` is one of `QUEUED`, `RUNNING`, `PASSED`, `REJECTED` and `ERROR`;
-    `message` is what the evaluator said (e.g. why it rejected the
-    submission, or why it failed); `metrics` are the measured metrics, by
-    name, once it passed.
+    `status` is one of `DRAFT` (not submitted yet), `SUBMITTED` (not
+    evaluated: the competition has no evaluator, or its evaluation isn't
+    queued yet), `QUEUED`, `RUNNING`, `ACCEPTED`, `REJECTED`, `ERROR` (the
+    evaluation couldn't run to completion) and `DISQUALIFIED` (the host took
+    it off the leaderboard). `settled` is whether the status won't change on
+    its own (it is neither queued nor running). `kind` (`VERIFIER` or
+    `MEASURE`), `message` (what the evaluator said, e.g. why it rejected the
+    submission) and `attempt` (how many times it was retried) come from the
+    evaluation the status comes from, if any; `metrics` are the metrics
+    measured last, by name.
     """
 
     status: str
     message: Optional[str] = None
     metrics: Optional[Dict[str, Any]] = None
     kind: Optional[str] = None
+    attempt: Optional[int] = None
+    settled: bool = None  # type: ignore[assignment]
 
-    @property
-    def settled(self) -> bool:
-        return self.status not in _PENDING
+    def __post_init__(self) -> None:
+        if self.settled is None:
+            object.__setattr__(self, "settled", self.status not in _PENDING)
 
     @classmethod
-    def from_evaluations(cls, evaluations: List[Mapping[str, Any]]) -> Optional["EvaluationResult"]:
-        current = [e for e in evaluations if e.get("latest")] or list(evaluations)
-        if not current:
-            return None
-        current.sort(key=lambda e: str(e.get("createdAt") or ""))
-        pending = [e for e in current if e.get("status") in _PENDING]
-        failed = [e for e in current if e.get("status") in ("REJECTED", "ERROR")]
-        head = (pending or failed or current)[-1]
-        metrics = head.get("metrics")
-        if metrics is None:
-            for evaluation in reversed(current):
-                if evaluation.get("status") == "PASSED" and evaluation.get("metrics"):
-                    metrics = evaluation["metrics"]
-                    break
+    def from_result(cls, result: Mapping[str, Any]) -> "EvaluationResult":
+        """The result from the API's `Submission.result`."""
+        evaluation = result.get("evaluation") or {}
+        settled = result.get("settled")
         return cls(
-            status=str(head.get("status")),
-            message=head.get("message"),
-            metrics=metrics,
-            kind=head.get("kind"),
+            status=str(result.get("status")),
+            message=evaluation.get("message"),
+            metrics=result.get("metrics"),
+            kind=evaluation.get("kind"),
+            attempt=evaluation.get("attempt"),
+            settled=None if settled is None else bool(settled),
         )
 
 
@@ -283,7 +277,7 @@ class Submission:
 
     @property
     def status(self) -> str:
-        """`DRAFT` or `SUBMITTED`."""
+        """`DRAFT` or `SUBMITTED`; see `evaluation` for where it stands."""
         return str(self._ensure().get("status"))
 
     @property
@@ -302,25 +296,23 @@ class Submission:
         return None if score is None else float(score)
 
     @property
-    def evaluations(self) -> List[Dict[str, Any]]:
-        """Every evaluation of the submission, oldest first, as returned by the API."""
-        return list(self._ensure().get("evaluations") or [])
-
-    @property
     def evaluation(self) -> Optional[EvaluationResult]:
-        """The current result, or None while there is no evaluation."""
-        return EvaluationResult.from_evaluations(self.evaluations)
+        """Where it stands (see `EvaluationResult`), or None if the platform
+        didn't say."""
+        result = self._ensure().get("result")
+        return None if result is None else EvaluationResult.from_result(result)
 
     @property
     def settled(self) -> bool:
-        """Whether it is submitted and no evaluation is queued or running."""
+        """Whether it is submitted and its result won't change on its own
+        (no evaluation is queued or running)."""
         evaluation = self.evaluation
         return self.status == "SUBMITTED" and (evaluation is None or evaluation.settled)
 
     def wait(
         self, timeout: Optional[float] = None, poll_interval: float = 5.0
     ) -> Optional[EvaluationResult]:
-        """Poll until the evaluation is settled, returning its result.
+        """Poll until the submission is settled, returning its result.
 
         A poll that fails transiently (a network error, the platform briefly
         unavailable) is retried with exponential backoff; the wait gives up

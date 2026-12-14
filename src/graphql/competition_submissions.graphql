@@ -26,16 +26,14 @@ fragment SubmissionFields on Submission {
     size
     uploaded
   }
-  evaluations {
-    id
-    kind
+  result {
     status
-    message
+    settled
     metrics
-    latest
-    attempt
-    createdAt
-    startedAt
-    finishedAt
+    evaluation {
+      kind
+      message
+      attempt
+    }
   }
 }
