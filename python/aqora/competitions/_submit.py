@@ -61,6 +61,7 @@ query CompetitionSubmissionSpec($slug: String!) {
     id
     slug
     submissionDeadline
+    maxArtifactSize
     artifacts {
       name
       contentType
@@ -148,12 +149,18 @@ POLL_MAX_FAILURES = 8
 
 
 class SubmissionError(Exception):
-    """The platform refused a submission step.
+    """The platform refused a submission step, or a submission failed.
 
-    `code` is the platform's error code when it gave one, e.g.
+    `code` is a machine-readable error code when there is one, e.g.
     `SUBMISSION_DEADLINE_PASSED`, `SUBMISSION_LIMIT_REACHED` (with
-    `extensions["resetsAt"]`) or `MISSING_SUBMISSION_ARTIFACTS` (with
-    `extensions["artifacts"]`).
+    `extensions["resetsAt"]`), `MISSING_SUBMISSION_ARTIFACTS` or
+    `UNKNOWN_COMPETITION_ARTIFACT` (with `extensions["artifacts"]`),
+    `DUPLICATE_ARTIFACT`, `SUBMISSION_ARTIFACT_EMPTY` or
+    `SUBMISSION_ARTIFACT_TOO_LARGE` (with `extensions["artifact"]`), or `SUBMISSION_NOT_SUBMITTED` (waiting on a
+    draft). When `submit` fails after creating its draft,
+    `extensions["submission"]` is `{"id": ..., "deleted": ...}`: the draft,
+    and whether it was deleted (it isn't when it was submitted after all), and
+    the original error is the exception's `__cause__`.
     """
 
     def __init__(
@@ -187,16 +194,22 @@ def _send(client: "Client", query: str, **variables: Any) -> Any:
         raise
 
 
+_TRANSIENT_STATUSES = (408, 429)
+
+
 def _is_transient(error: BaseException) -> bool:
-    """Whether `error` is worth retrying: a network error or an error status
-    from the platform (no GraphQL errors), or the platform's own
-    `INTERNAL_SERVER_ERROR`."""
+    """Whether `error` is worth retrying: a network error, an HTTP 5xx, 408 or
+    429 from the platform, or the platform's own `INTERNAL_SERVER_ERROR`."""
     from aqora import ClientError
 
     if isinstance(error, SubmissionError):
         return error.code == "INTERNAL_SERVER_ERROR"
     if isinstance(error, ClientError):
-        return not getattr(error, "graphql_errors", None)
+        if getattr(error, "graphql_errors", None):
+            return False
+        status = getattr(error, "status", None)
+        # No status: the request didn't get an answer.
+        return status is None or status >= 500 or status in _TRANSIENT_STATUSES
     return isinstance(error, (ConnectionError, TimeoutError))
 
 
@@ -314,7 +327,8 @@ class Submission:
     ) -> Optional[EvaluationResult]:
         """Poll until the submission is settled, returning its result.
 
-        A poll that fails transiently (a network error, the platform briefly
+        Raises `SubmissionError` with the code `SUBMISSION_NOT_SUBMITTED` for
+        a draft, which would never settle. A poll that fails transiently (a network error, the platform briefly
         unavailable) is retried with exponential backoff; the wait gives up
         after `POLL_MAX_FAILURES` in a row, or at `timeout`.
         """
@@ -338,6 +352,11 @@ class Submission:
 
         poll()
         while not self.settled:
+            if self.status == "DRAFT":
+                raise SubmissionError(
+                    f"Submission {self.id} is a draft: it was never submitted",
+                    code="SUBMISSION_NOT_SUBMITTED",
+                )
             if timed_out():
                 raise TimeoutError(
                     f"Submission {self.id} was not evaluated within {timeout} seconds"
@@ -435,6 +454,17 @@ def _upload(client: "Client", submission_id: str, name: str, source: ArtifactSou
     )
 
 
+def _draft_error(error: Exception, submission_id: str, deleted: bool) -> SubmissionError:
+    """`error`, which happened after the draft `submission_id` was created, as
+    a `SubmissionError` naming the draft and whether it was deleted."""
+    if isinstance(error, SubmissionError):
+        message, code, extensions = error.message, error.code, dict(error.extensions)
+    else:
+        message, code, extensions = str(error) or type(error).__name__, None, {}
+    extensions["submission"] = {"id": submission_id, "deleted": deleted}
+    return SubmissionError(message, code=code, extensions=extensions)
+
+
 def submit(
     competition: str,
     artifacts: Optional[Mapping[str, ArtifactSource]] = None,
@@ -454,13 +484,20 @@ def submit(
 
     The submission is created, its artifacts uploaded and it is submitted for
     evaluation. With `wait=True`, this returns once it is evaluated (see
-    `Submission.wait`). Raises `SubmissionError` when the platform refuses it,
-    e.g. after the deadline or once the daily limit is reached.
+    `Submission.wait`). Raises `SubmissionError` when the files don't fit the
+    competition or the platform refuses them, e.g. after the deadline or once
+    the daily limit is reached. If submitting fails after the draft was
+    created, the draft is deleted and the `SubmissionError` names it (see
+    `SubmissionError`); an interruption (`KeyboardInterrupt`) deletes it too.
     """
     files: Dict[str, ArtifactSource] = dict(artifacts or {})
     for name, source in named.items():
         if name in files:
-            raise ValueError(f"Artifact `{name}` is given twice")
+            raise SubmissionError(
+                f"Artifact `{name}` is given twice",
+                code="DUPLICATE_ARTIFACT",
+                extensions={"artifact": name},
+            )
         files[name] = source
 
     client = client or _default_client()
@@ -472,9 +509,11 @@ def submit(
     expected = [artifact["name"] for artifact in spec.get("artifacts") or []]
     unknown = [name for name in files if name not in expected]
     if unknown:
-        raise ValueError(
+        raise SubmissionError(
             f"The competition has no artifact named {', '.join(f'`{n}`' for n in unknown)}"
-            f" (expected: {', '.join(f'`{n}`' for n in expected) or 'none'})"
+            f" (expected: {', '.join(f'`{n}`' for n in expected) or 'none'})",
+            code="UNKNOWN_COMPETITION_ARTIFACT",
+            extensions={"artifacts": unknown},
         )
     missing = [name for name in expected if name not in files]
     if missing:
@@ -483,9 +522,22 @@ def submit(
             code="MISSING_SUBMISSION_ARTIFACTS",
             extensions={"artifacts": missing},
         )
+    max_size = spec.get("maxArtifactSize")
     for name, source in files.items():
-        if _source_size(name, source) == 0:
-            raise ValueError(f"Artifact `{name}` is empty")
+        size = _source_size(name, source)
+        if size == 0:
+            raise SubmissionError(
+                f"Artifact `{name}` is empty",
+                code="SUBMISSION_ARTIFACT_EMPTY",
+                extensions={"artifact": name},
+            )
+        if max_size is not None and size > max_size:
+            raise SubmissionError(
+                f"Artifact `{name}` is {size} bytes, more than the competition's "
+                f"limit of {max_size} bytes",
+                code="SUBMISSION_ARTIFACT_TOO_LARGE",
+                extensions={"artifact": name, "size": size, "maxArtifactSize": max_size},
+            )
 
     submission_id = _send(client, CREATE_SUBMISSION_MUTATION, competitionId=spec["id"])[
         "createSubmission"
@@ -494,12 +546,17 @@ def submit(
         for name in expected:
             _upload(client, submission_id, name, files[name])
         data = _send(client, SUBMIT_SUBMISSION_MUTATION, submissionId=submission_id)
-    except BaseException:
+    except BaseException as error:
+        # Don't leave a half-made draft behind. This fails if it was submitted
+        # after all (the response was lost): it is no longer a draft.
         try:
             _send(client, DELETE_SUBMISSION_MUTATION, submissionId=submission_id)
+            deleted = True
         except Exception:
-            pass
-        raise
+            deleted = False
+        if not isinstance(error, Exception):
+            raise
+        raise _draft_error(error, submission_id, deleted) from error
 
     submission = Submission(submission_id, client=client)
     submission._data = data["submitSubmission"]

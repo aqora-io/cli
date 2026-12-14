@@ -28,6 +28,10 @@ REPO = Path(__file__).resolve().parent.parent
 # --- A fake platform ---------------------------------------------------------
 
 
+# A response body cut short: the connection drops mid-body.
+TRUNCATED: Dict[str, Any] = {"data": None}
+
+
 class FakePlatform:
     def __init__(self) -> None:
         self.files: Dict[str, bytes] = {}
@@ -70,6 +74,13 @@ class FakePlatform:
                 payload = json.dumps(body).encode()
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
+                if body is TRUNCATED:
+                    # Promise more than is sent, then hang up.
+                    self.send_header("Content-Length", str(len(payload) + 100))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    self.close_connection = True
+                    return
                 self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
                 self.wfile.write(payload)
@@ -552,6 +563,59 @@ def test_outcome_exception(tmp_path, platform, capsys):
     assert "Traceback" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("code", [None, 0, 75, "bye"])
+@pytest.mark.parametrize("step", ["verify", "measure"])
+def test_evaluator_exits_fail_the_evaluation(tmp_path, platform, step, code):
+    # Not the harness's own exit status: 0 would look reported, 75 retried.
+    line = "text = input.circuit.read_text()" if step == "verify" else "return Metrics("
+    source = PLAIN_EVALUATOR.replace(
+        line, f"import sys; sys.exit({code!r})\n        {line}", 1
+    )
+    with pytest.raises(SystemExit) as error:
+        run_functions(tmp_path, platform, source)
+    called = "sys.exit()" if code is None else f"sys.exit({code!r})"
+    assert error.value.code == f"{step} called {called}"
+
+
+def test_evaluator_base_exceptions_fail_the_evaluation(tmp_path, platform):
+    source = PLAIN_EVALUATOR.replace(
+        "text = input.circuit.read_text()",
+        "raise GeneratorExit('odd')\n        text = input.circuit.read_text()",
+    )
+    with pytest.raises(SystemExit) as error:
+        run_functions(tmp_path, platform, source)
+    assert str(error.value.code).startswith("verify raised GeneratorExit: odd (evaluator.py, line ")
+
+
+def test_keyboard_interrupts_are_not_the_evaluators(tmp_path, platform):
+    source = PLAIN_EVALUATOR.replace(
+        "text = input.circuit.read_text()",
+        "raise KeyboardInterrupt\n        text = input.circuit.read_text()",
+    )
+    with pytest.raises(KeyboardInterrupt):
+        run_functions(tmp_path, platform, source)
+
+
+def test_input_exits_fail_the_evaluation(tmp_path, platform):
+    source = PLAIN_EVALUATOR.replace(
+        "        circuit: Artifact\n",
+        "        circuit: Artifact\n\n"
+        "        def __post_init__(self):\n"
+        "            raise SystemExit(0)\n",
+        1,
+    )
+    with pytest.raises(SystemExit) as error:
+        run_functions(tmp_path, platform, source)
+    assert error.value.code == "Creating the evaluator's `Input` called sys.exit(0)"
+
+
+def test_notebook_exits_fail_the_import(tmp_path):
+    path = write(tmp_path, "import sys\nsys.exit(75)\n")
+    with pytest.raises(SystemExit) as error:
+        harness.load_notebook(path)
+    assert error.value.code == "Importing the evaluator notebook called sys.exit(75)"
+
+
 def test_outcome_functions_without_input(tmp_path, platform):
     source = """
         def verify():
@@ -807,6 +871,13 @@ def test_report_gives_up_transiently(platform, tmp_path, monkeypatch, capsys):
     message = "Reporting the evaluation failed after 4 attempts: HTTP 500"
     assert summary.read_text() == message
     assert message in capsys.readouterr().err
+
+
+def test_report_retries_cut_responses(platform):
+    platform.responses += [(200, TRUNCATED), (400, TRUNCATED)]
+    context = harness.read_context(environ(platform))
+    assert harness.report(context, harness.Outcome(accepted=True)) == "PASSED"
+    assert len(platform.requests) == 3
 
 
 def test_report_retries_internal_server_errors(platform):
@@ -1081,21 +1152,37 @@ def test_submit_validates_artifacts_before_creating(monkeypatch, tmp_path):
                 "id": "Q29tcGV0aXRpb246MQ==",
                 "slug": "c",
                 "submissionDeadline": None,
+                "maxArtifactSize": 4,
                 "artifacts": [{"name": "circuit.qasm", "contentType": "text/plain"}],
             }
         }
 
     monkeypatch.setattr(_submit, "_send", fake_send)
-    with pytest.raises(ValueError, match="no artifact named `layout`"):
+    with pytest.raises(_submit.SubmissionError, match="no artifact named `layout`") as error:
         _submit.submit("c", {"layout": b"x"}, client=object())
+    assert error.value.code == "UNKNOWN_COMPETITION_ARTIFACT"
+    assert error.value.extensions["artifacts"] == ["layout"]
     with pytest.raises(_submit.SubmissionError) as error:
         _submit.submit("c", client=object())
     assert error.value.code == "MISSING_SUBMISSION_ARTIFACTS"
     assert error.value.extensions["artifacts"] == ["circuit.qasm"]
     empty = tmp_path / "empty"
     empty.write_bytes(b"")
-    with pytest.raises(ValueError, match="is empty"):
+    with pytest.raises(_submit.SubmissionError, match="is empty") as error:
         _submit.submit("c", {"circuit.qasm": empty}, client=object())
+    assert error.value.code == "SUBMISSION_ARTIFACT_EMPTY"
+    with pytest.raises(_submit.SubmissionError, match="limit of 4 bytes") as error:
+        _submit.submit("c", {"circuit.qasm": b"12345"}, client=object())
+    assert error.value.code == "SUBMISSION_ARTIFACT_TOO_LARGE"
+    assert error.value.extensions == {
+        "artifact": "circuit.qasm",
+        "size": 5,
+        "maxArtifactSize": 4,
+    }
+    with pytest.raises(_submit.SubmissionError, match="given twice") as error:
+        _submit.submit("c", {"layout": b"x"}, client=object(), layout=b"y")
+    assert error.value.code == "DUPLICATE_ARTIFACT"
+    assert error.value.extensions == {"artifact": "layout"}
     assert all("createSubmission" not in query for query in calls)
 
 
@@ -1178,7 +1265,88 @@ def test_submit_deletes_the_draft_on_failure(monkeypatch):
     with pytest.raises(_submit.SubmissionError) as error:
         _submit.submit("c", client=object())
     assert error.value.code == "SUBMISSION_LIMIT_REACHED"
+    assert error.value.extensions["limit"] == 2
+    assert error.value.extensions["submission"] == {"id": "S", "deleted": True}
+    assert isinstance(error.value.__cause__, _submit.SubmissionError)
     assert sent == ["CompetitionSubmissionSpec", "CreateSubmission", "SubmitSubmission", "DeleteSubmission"]
+
+
+def _failing_submit(monkeypatch, failure, delete_fails=False):
+    from aqora.competitions import _submit
+
+    sent = []
+
+    def fake_send(client, query, **variables):
+        name = query.split("(")[0].split()[-1]
+        sent.append(name)
+        if name == "CompetitionSubmissionSpec":
+            return {"competitionBySlug": {"id": "C", "artifacts": []}}
+        if name == "CreateSubmission":
+            return {"createSubmission": {"node": {"id": "S"}}}
+        if name == "SubmitSubmission":
+            raise failure
+        if delete_fails:
+            raise _submit.SubmissionError("Not a draft", code="SUBMISSION_NOT_A_DRAFT")
+        return {"deleteSubmission": "S"}
+
+    monkeypatch.setattr(_submit, "_send", fake_send)
+    return sent
+
+
+def test_submit_names_a_draft_it_could_not_delete(monkeypatch):
+    from aqora import ClientError
+    from aqora.competitions import _submit
+
+    # Submitted after all, but the response was lost: no draft to delete.
+    lost = ClientError("connection reset")
+    _failing_submit(monkeypatch, lost, delete_fails=True)
+    with pytest.raises(_submit.SubmissionError) as error:
+        _submit.submit("c", client=object())
+    assert error.value.code is None
+    assert error.value.message == "connection reset"
+    assert error.value.extensions == {"submission": {"id": "S", "deleted": False}}
+    assert error.value.__cause__ is lost
+
+
+def test_an_interrupted_submit_deletes_its_draft(monkeypatch):
+    from aqora.competitions import _submit
+
+    sent = _failing_submit(monkeypatch, KeyboardInterrupt())
+    with pytest.raises(KeyboardInterrupt):
+        _submit.submit("c", client=object())
+    assert sent[-1] == "DeleteSubmission"
+
+
+def test_waiting_on_a_draft_fails_at_once(monkeypatch):
+    from aqora.competitions import _submit
+
+    def refresh(self):
+        self._data = {"status": "DRAFT", "result": _result("DRAFT")}
+        return self
+
+    monkeypatch.setattr(_submit.Submission, "refresh", refresh)
+    monkeypatch.setattr(_submit.time, "sleep", lambda _: pytest.fail("waited on a draft"))
+    with pytest.raises(_submit.SubmissionError) as error:
+        _submit.Submission("S", client=object()).wait()  # type: ignore[arg-type]
+    assert error.value.code == "SUBMISSION_NOT_SUBMITTED"
+
+
+def test_only_transient_client_errors_are_retried():
+    from aqora import ClientError
+    from aqora.competitions import _submit
+
+    def client_error(status=None, graphql_errors=None):
+        error = ClientError("failed", graphql_errors)
+        if status is not None:
+            error.status = status
+        return error
+
+    assert _submit._is_transient(client_error())  # no answer: a network error
+    for status in (500, 502, 503, 408, 429):
+        assert _submit._is_transient(client_error(status))
+    for status in (400, 401, 403, 404):
+        assert not _submit._is_transient(client_error(status))
+    assert not _submit._is_transient(client_error(graphql_errors=[{"message": "no"}]))
 
 
 def test_math_is_finite_guard():

@@ -23,6 +23,8 @@ Exit statuses (the platform runs this as a kubimo NotebookJob in module mode):
 - 0: the result was reported.
 - 1, with a message (`SystemExit("...")`): the evaluation failed for good
   (a broken or out-of-date evaluator, a refused report); the message says why.
+  Evaluator code that calls `sys.exit` fails it this way too, whatever the
+  code it exits with.
 - 75 (`EX_TEMPFAIL`): a transient infrastructure failure (a submitted file
   that could not be downloaded, a report the platform did not take after its
   retries); the platform runs the evaluation again. The message is written to
@@ -50,6 +52,7 @@ the submitted files only.
 from __future__ import annotations
 
 import dataclasses
+import http.client
 import importlib.util
 import inspect
 import ipaddress
@@ -371,7 +374,11 @@ def load_notebook(path: os.PathLike | str) -> ModuleType:
     sys.modules[name] = module
     try:
         spec.loader.exec_module(module)
-    except Exception as error:
+    except KeyboardInterrupt:
+        raise
+    except SystemExit as exit:
+        _fail(f"Importing the evaluator notebook called {_exit_call(exit)}")
+    except BaseException as error:
         traceback.print_exc()
         detail = error.msg if isinstance(error, SyntaxError) else str(error)
         _fail(
@@ -379,6 +386,12 @@ def load_notebook(path: os.PathLike | str) -> ModuleType:
             f"{detail}{_notebook_line(error, path)}"
         )
     return module
+
+
+def _exit_call(exit: SystemExit) -> str:
+    """`sys.exit(code)`, for the evaluator code that raised `exit`: the
+    harness's exit status is its own, never the evaluator's."""
+    return "sys.exit()" if exit.code is None else f"sys.exit({exit.code!r})"
 
 
 def _notebook_line(error: BaseException, path: Path) -> str:
@@ -540,9 +553,11 @@ def _call(name: str, function: Callable[..., Any], value: Any, path: Optional[Pa
         except (TypeError, ValueError):
             takes_input = True
         return function(value) if takes_input else function()
-    except Rejected:
+    except (Rejected, KeyboardInterrupt):
         raise
-    except Exception as error:
+    except SystemExit as exit:
+        _fail(f"{name} called {_exit_call(exit)}")
+    except BaseException as error:
         traceback.print_exc()
         unavailable = _unavailable_in(error)
         if unavailable is not None:
@@ -579,9 +594,11 @@ def _make_input(input_cls: type, artifacts: Mapping[str, Artifact], path: Option
     submission; anything else is the evaluator's error."""
     try:
         return input_cls(**artifacts)
-    except Rejected:
+    except (Rejected, KeyboardInterrupt):
         raise
-    except Exception as error:
+    except SystemExit as exit:
+        _fail(f"Creating the evaluator's `Input` called {_exit_call(exit)}")
+    except BaseException as error:
         traceback.print_exc()
         unavailable = _unavailable_in(error)
         if unavailable is not None:
@@ -730,13 +747,19 @@ def _post(url: str, body: bytes, token: str) -> Dict[str, Any]:
     except urllib.error.HTTPError as error:
         if error.code >= 500 or error.code in (408, 429):
             raise _Transient(f"HTTP {error.code}") from error
-        payload = error.read()
+        try:
+            payload = error.read()
+        except (http.client.HTTPException, OSError) as read_error:
+            raise _Transient(f"HTTP {error.code}: {type(read_error).__name__}") from read_error
         try:
             return json.loads(payload)
         except (json.JSONDecodeError, UnicodeDecodeError):
             _fail(f"Reporting the evaluation failed: HTTP {error.code}")
     except (urllib.error.URLError, OSError) as error:
         raise _Transient(str(getattr(error, "reason", error))) from error
+    except http.client.HTTPException as error:
+        # e.g. `IncompleteRead`: the connection dropped mid-response.
+        raise _Transient(f"{type(error).__name__}: {error}") from error
     try:
         return json.loads(payload)
     except (json.JSONDecodeError, UnicodeDecodeError) as error:

@@ -196,6 +196,30 @@ impl<B, E> RetryClassifier<http::Response<B>, E> for RetryStatusCodeRange {
     }
 }
 
+/// Retries failed requests and the statuses worth retrying: 5xx, 408
+/// (Request Timeout) and 429 (Too Many Requests). Unlike
+/// [`RetryStatusCodeRange::for_client_and_server_errors`], not the other 4xx,
+/// which a retry won't fix (e.g. an expired presigned URL).
+#[derive(Clone, Debug, Default)]
+pub struct RetryTransientErrors;
+
+impl RetryTransientErrors {
+    pub fn is_transient(status: http::StatusCode) -> bool {
+        status.is_server_error()
+            || status == http::StatusCode::REQUEST_TIMEOUT
+            || status == http::StatusCode::TOO_MANY_REQUESTS
+    }
+}
+
+impl<B, E> RetryClassifier<http::Response<B>, E> for RetryTransientErrors {
+    fn should_retry(&self, result: &Result<http::Response<B>, E>) -> bool {
+        match result {
+            Ok(res) => Self::is_transient(res.status()),
+            Err(_) => true,
+        }
+    }
+}
+
 pub struct BackoffPolicy<R, B> {
     retry_classifer: Arc<R>,
     backoff: B,
@@ -349,6 +373,25 @@ mod tests {
             delays,
             vec![Duration::from_secs(60), Duration::from_secs(60)]
         );
+    }
+
+    #[test]
+    fn only_transient_errors_are_retried() {
+        let classifier = RetryTransientErrors;
+        let retries = |status: u16| {
+            let response = http::Response::builder().status(status).body(()).unwrap();
+            RetryClassifier::<_, ()>::should_retry(&classifier, &Ok(response))
+        };
+        for status in [500, 502, 503, 408, 429] {
+            assert!(retries(status), "{status}");
+        }
+        for status in [200, 400, 403, 404] {
+            assert!(!retries(status), "{status}");
+        }
+        assert!(RetryClassifier::<http::Response<()>, _>::should_retry(
+            &classifier,
+            &Err(())
+        ));
     }
 
     #[test]

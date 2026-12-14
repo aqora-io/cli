@@ -87,6 +87,9 @@ impl Cli {
             cmd.error(clap::error::ErrorKind::InvalidValue, err).exit();
         }
         global.color.set_override();
+        // Competition commands handle interrupts themselves: `submit` deletes
+        // its draft, and `--json` reports them.
+        let handles_interrupts = matches!(self.commands, Commands::Competition { .. });
         let run = async move {
             match self.commands {
                 Commands::New { args } => new(args, global).await,
@@ -101,12 +104,12 @@ impl Cli {
                 Commands::Info(args) => info(args, global).await,
             }
         };
+        if handles_interrupts {
+            return run.await;
+        }
         tokio::select! {
             res = run => res,
-            _ = shutdown_signal() => {
-                tracing::warn!("Exiting!");
-                Ok(())
-            }
+            _ = shutdown_signal() => Err(crate::error::user("Interrupted", "")),
         }
     }
 

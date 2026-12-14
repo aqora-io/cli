@@ -93,14 +93,17 @@ aqora competition status <submission-id> --wait  # one submission's evaluation
 
 Every command takes `--json`. A JSON error carries a `message`, a `kind`
 (`user`: something to fix on your side; `system`: the platform or the network
-failed), the platform's `code` when it gave one, and, once the submission was
-created, `submission` (`id`, `uuid`).
+failed), a machine-readable `code` when there is one (e.g. `INTERRUPTED` on
+Ctrl-C), and, once the submission was created, `submission` (`id`, `uuid`, and
+for a failed `submit`, whether its draft was `deleted`). Interrupting
+`submit` deletes its draft, unless it was already submitted.
 
 A submission's `result` says where it stands: its `status` (`DRAFT`,
 `SUBMITTED`, `QUEUED`, `RUNNING`, `ACCEPTED`, `REJECTED`, `ERROR` or
 `DISQUALIFIED`), whether it is `settled` (not queued or running), the `kind`,
 `message` and `attempt` of the evaluation it comes from, and the `metrics`
-measured last. `--wait` returns once the submission is settled.
+measured last. `--wait` returns once the submission is settled, and fails at
+once with `SUBMISSION_NOT_SUBMITTED` for a draft, which never settles.
 
 Or from Python:
 

@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{future::Future, time::Duration};
 
 use chrono::Utc;
 use graphql_client::GraphQLQuery;
@@ -10,6 +10,7 @@ use crate::{
     error::{self, Error},
     graphql_client::{custom_scalars::*, GraphQLClient, GraphQLError},
     id::{Id, NodeType},
+    shutdown::shutdown_signal,
 };
 
 #[allow(clippy::upper_case_acronyms)]
@@ -188,6 +189,10 @@ impl Failure {
                 "Accept the competition's latest rules on aqora first.".to_string()
             }
             "SUBMISSION_ARTIFACT_EMPTY" => "Artifacts can't be empty files.".to_string(),
+            "SUBMISSION_ARTIFACT_TOO_LARGE" => {
+                "See `aqora competition info` for the largest file a submission can contain."
+                    .to_string()
+            }
             _ => "Check your arguments and try again.".to_string(),
         };
         Failure::new(error::user(&message, &advice), Some(&code), extra)
@@ -195,6 +200,24 @@ impl Failure {
 }
 
 pub type CommandResult<T = ()> = std::result::Result<T, Failure>;
+
+/// The command was interrupted (Ctrl-C or SIGTERM).
+pub fn interrupted() -> Failure {
+    Failure::user(
+        "INTERRUPTED",
+        "Interrupted",
+        "The command was stopped before it finished.",
+        Map::new(),
+    )
+}
+
+/// `command`, or an `INTERRUPTED` failure on Ctrl-C or SIGTERM.
+pub async fn interruptible<T>(command: impl Future<Output = CommandResult<T>>) -> CommandResult<T> {
+    tokio::select! {
+        result = command => result,
+        _ = shutdown_signal() => Err(interrupted()),
+    }
+}
 
 pub fn print_json(value: &impl Serialize) -> CommandResult {
     println!(
@@ -382,8 +405,10 @@ fn poll_retry_delay(failures: u32) -> Duration {
         .min(POLL_RETRY_MAX_DELAY)
 }
 
-/// Poll the submission until it is settled. A poll that fails transiently is
-/// retried with exponential backoff; any failure names the submission.
+/// Poll the submission until it is settled. A draft, which would never
+/// settle, fails with `SUBMISSION_NOT_SUBMITTED`. A poll that fails
+/// transiently is retried with exponential backoff; any failure names the
+/// submission.
 pub async fn wait_until_settled(
     client: &GraphQLClient,
     global: &GlobalArgs,
@@ -412,6 +437,10 @@ async fn wait_until_settled_inner(
         global.spinner()
     };
     while !submission.settled() {
+        if submission.status == "DRAFT" {
+            pb.finish_and_clear();
+            return Err(not_submitted(&submission));
+        }
         let status = submission.result.status.to_lowercase();
         pb.set_message(format!(
             "Evaluating submission {}: {status}",
@@ -459,6 +488,18 @@ async fn wait_until_settled_inner(
     }
     pb.finish_and_clear();
     Ok(submission)
+}
+
+fn not_submitted(submission: &SubmissionView) -> Failure {
+    Failure::user(
+        "SUBMISSION_NOT_SUBMITTED",
+        &format!(
+            "Submission {} is a draft: it was never submitted",
+            submission.uuid()
+        ),
+        "Only submitted submissions are evaluated; submit again with `aqora competition submit`.",
+        Map::new(),
+    )
 }
 
 fn compact(value: &Value) -> String {
@@ -600,6 +641,30 @@ mod tests {
         }));
         draft.status = "DRAFT".into();
         assert!(!draft.settled());
+    }
+
+    #[tokio::test]
+    async fn waiting_on_a_draft_fails_at_once() {
+        let mut draft = submission(json!({
+            "status": "DRAFT",
+            "settled": true,
+            "metrics": null,
+            "evaluation": null,
+        }));
+        draft.status = "DRAFT".into();
+        let client = GraphQLClient::new("http://127.0.0.1:9/graphql".parse().unwrap());
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            global: GlobalArgs,
+        }
+        let global = <Cli as clap::Parser>::parse_from(["aqora"]).global;
+        let failure = wait_until_settled(&client, &global, draft, None, true)
+            .await
+            .unwrap_err();
+        assert_eq!(failure.details["code"], "SUBMISSION_NOT_SUBMITTED");
+        assert_eq!(failure.details["kind"], "user");
+        assert_eq!(failure.details["submission"]["id"], "S");
     }
 
     #[test]

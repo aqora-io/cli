@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 use aqora_client::{
     error::BoxError,
     multipart::{BufferOptions, Multipart},
-    retry::{BackoffRetryLayer, ExponentialBackoffBuilder, RetryStatusCodeRange},
+    retry::{BackoffRetryLayer, ExponentialBackoffBuilder, RetryTransientErrors},
     Client,
 };
 use async_trait::async_trait;
@@ -16,14 +16,15 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use url::Url;
 
 use super::common::{
-    competition_spec, deadline_passed, print_json, print_submission, wait_until_settled,
-    CommandResult, Failure, SubmissionView,
+    competition_spec, deadline_passed, interrupted, print_json, print_submission,
+    wait_until_settled, CommandResult, Failure, SubmissionView,
 };
 use crate::{
     commands::GlobalArgs,
     error,
     graphql_client::{custom_scalars::*, GraphQLClient},
     progress_bar::pretty_bytes,
+    shutdown::shutdown_signal,
 };
 
 #[allow(clippy::upper_case_acronyms)]
@@ -185,10 +186,11 @@ async fn upload_artifact(
         .for_total_size(size as usize)
         .for_concurrency(UPLOAD_CONCURRENCY);
     // Each part's PUT is retried with backoff: one dropped connection should
-    // not fail the whole submission.
+    // not fail the whole submission. Not a 4xx other than 408 and 429: an
+    // expired or refused URL won't work any better a second time.
     let mut s3_client = client.clone();
     s3_client.s3_layer(BackoffRetryLayer::new(
-        RetryStatusCodeRange::for_client_and_server_errors(),
+        RetryTransientErrors,
         ExponentialBackoffBuilder::default(),
     ));
     let mut upload = s3_client
@@ -219,7 +221,19 @@ async fn upload_artifact(
     Ok(())
 }
 
-pub async fn submit(args: Submit, global: GlobalArgs) -> CommandResult {
+/// What `submit` checked before creating its draft.
+struct Prepared {
+    client: GraphQLClient,
+    competition_id: String,
+    /// The competition's artifacts, in its order (the order `info` lists
+    /// them in).
+    expected: Vec<String>,
+    /// Each artifact's path and size, by name.
+    files: BTreeMap<String, (PathBuf, u64)>,
+}
+
+/// Check the files and the competition before creating the draft.
+async fn prepare(args: &Submit, global: &GlobalArgs) -> CommandResult<Prepared> {
     // Check the files before asking anything of the platform.
     let mut files = BTreeMap::new();
     for (name, path) in &args.artifacts {
@@ -249,7 +263,9 @@ pub async fn submit(args: Submit, global: GlobalArgs) -> CommandResult {
                 "SUBMISSION_ARTIFACT_EMPTY",
                 &format!("Artifact `{name}` is empty ({})", path.display()),
                 "Artifacts can't be empty files.",
-                Map::new(),
+                [("artifact".to_string(), json!(name))]
+                    .into_iter()
+                    .collect(),
             ));
         }
         files.insert(name.clone(), (path.clone(), metadata.len()));
@@ -288,6 +304,11 @@ pub async fn submit(args: Submit, global: GlobalArgs) -> CommandResult {
                 .into_iter()
                 .collect(),
         ));
+    }
+    for (name, (path, size)) in &files {
+        if let Some(failure) = too_large(name, path, *size, competition.max_artifact_size) {
+            return Err(failure);
+        }
     }
     let missing: Vec<&str> = expected
         .iter()
@@ -358,10 +379,33 @@ pub async fn submit(args: Submit, global: GlobalArgs) -> CommandResult {
         }
     }
 
+    Ok(Prepared {
+        expected: expected.iter().map(|name| name.to_string()).collect(),
+        competition_id: competition.id,
+        client,
+        files,
+    })
+}
+
+pub async fn submit(args: Submit, global: GlobalArgs) -> CommandResult {
+    // Interrupts are handled here rather than by dropping the command, which
+    // would leave the draft behind. Polled first, so it listens from now on.
+    let mut interrupt = std::pin::pin!(shutdown_signal());
+    let Prepared {
+        client,
+        competition_id,
+        expected,
+        files,
+    } = tokio::select! {
+        biased;
+        _ = &mut interrupt => return Err(interrupted()),
+        prepared = prepare(&args, &global) => prepared?,
+    };
+
+    // Not interruptible: the draft it may create would be left behind. An
+    // interrupt meanwhile stops the upload before it starts.
     let submission_id = client
-        .send::<CreateSubmission>(create_submission::Variables {
-            competition_id: competition.id.clone(),
-        })
+        .send::<CreateSubmission>(create_submission::Variables { competition_id })
         .await?
         .create_submission
         .node
@@ -376,9 +420,8 @@ pub async fn submit(args: Submit, global: GlobalArgs) -> CommandResult {
         pb
     };
     let submitted = async {
-        // In the competition's order, the order `info` lists them in.
         for name in &expected {
-            let (path, size) = &files[*name];
+            let (path, size) = &files[name];
             pb.set_message(format!("Uploading {name}"));
             upload_artifact(&client, &submission_id, name, path, *size, &pb).await?;
         }
@@ -390,8 +433,15 @@ pub async fn submit(args: Submit, global: GlobalArgs) -> CommandResult {
             .await?
             .submit_submission;
         CommandResult::Ok(SubmissionView::from_fields(&submitted)?)
-    }
-    .await;
+    };
+    // Once submitted, the submission is no draft to delete: an interrupt
+    // while `submitSubmission` is in flight tries to, which fails if it went
+    // through.
+    let submitted = tokio::select! {
+        biased;
+        _ = &mut interrupt => Err(interrupted()),
+        submitted = submitted => submitted,
+    };
     pb.finish_and_clear();
     let submission = match submitted {
         Ok(submission) => submission,
@@ -417,14 +467,18 @@ pub async fn submit(args: Submit, global: GlobalArgs) -> CommandResult {
         println!("Submitted {}", submission.uuid());
     }
     let submission = if args.wait {
-        wait_until_settled(
-            &client,
-            &global,
-            submission,
-            args.timeout.map(Duration::from_secs),
-            args.json,
-        )
-        .await?
+        let id = submission.id.clone();
+        tokio::select! {
+            biased;
+            _ = &mut interrupt => return Err(interrupted().with_submission(&id)),
+            settled = wait_until_settled(
+                &client,
+                &global,
+                submission,
+                args.timeout.map(Duration::from_secs),
+                args.json,
+            ) => settled?,
+        }
     } else {
         submission
     };
@@ -442,6 +496,29 @@ pub async fn submit(args: Submit, global: GlobalArgs) -> CommandResult {
         }
         Ok(())
     }
+}
+
+/// A `SUBMISSION_ARTIFACT_TOO_LARGE` failure if the artifact `name` is
+/// larger than the competition's `max_size`.
+fn too_large(name: &str, path: &std::path::Path, size: u64, max_size: i64) -> Option<Failure> {
+    if size <= u64::try_from(max_size).unwrap_or(0) {
+        return None;
+    }
+    Some(Failure::user(
+        "SUBMISSION_ARTIFACT_TOO_LARGE",
+        &format!(
+            "Artifact `{name}` ({}) is {size} bytes, more than the competition's limit of {max_size} bytes",
+            path.display()
+        ),
+        "See `aqora competition info` for the largest file a submission can contain.",
+        [
+            ("artifact".to_string(), json!(name)),
+            ("size".to_string(), json!(size)),
+            ("maxArtifactSize".to_string(), json!(max_size)),
+        ]
+        .into_iter()
+        .collect(),
+    ))
 }
 
 /// A failure after the draft `submission_id` was created: it names the
@@ -471,6 +548,26 @@ mod tests {
             failure.details["submission"],
             json!({ "id": "S", "uuid": "S", "deleted": true })
         );
+    }
+
+    #[test]
+    fn artifacts_larger_than_the_limit_are_refused() {
+        let path = PathBuf::from("c.qasm");
+        assert!(too_large("c", &path, 10, 10).is_none());
+        let failure = too_large("c", &path, 11, 10).unwrap();
+        assert_eq!(failure.details["code"], "SUBMISSION_ARTIFACT_TOO_LARGE");
+        assert_eq!(failure.details["kind"], "user");
+        assert_eq!(failure.details["artifact"], "c");
+        assert_eq!(failure.details["size"], 11);
+        assert_eq!(failure.details["maxArtifactSize"], 10);
+    }
+
+    #[test]
+    fn interrupts_are_user_failures_with_a_code() {
+        let failure = draft_failure(interrupted(), "S", false);
+        assert_eq!(failure.details["code"], "INTERRUPTED");
+        assert_eq!(failure.details["kind"], "user");
+        assert_eq!(failure.details["submission"]["deleted"], false);
     }
 
     #[test]

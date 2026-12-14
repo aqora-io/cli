@@ -23,6 +23,9 @@ class GraphQLError(TypedDict):
 class ClientError(Exception):
     message: str
     graphql_errors: list[GraphQLError] | None
+    # The HTTP status the platform answered a GraphQL request with, when it
+    # was an error status.
+    status: int | None = None
 
     def __init__(self, message: str, graphql_errors: list[GraphQLError] | None = None):
         super().__init__(message)

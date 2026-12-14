@@ -11,6 +11,8 @@ use serde_json::json;
 use crate::commands::GlobalArgs;
 use crate::error::Result;
 
+use common::interruptible;
+
 use info::{info, Info};
 use status::{status, Status};
 use submissions::{submissions, Submissions};
@@ -43,10 +45,11 @@ impl Competition {
 pub async fn competition(args: Competition, global: GlobalArgs) -> Result<()> {
     let json = args.json();
     let result = match args {
-        Competition::Info(args) => info(args, global).await,
+        Competition::Info(args) => interruptible(info(args, global)).await,
+        // Handles interrupts itself, to delete its draft.
         Competition::Submit(args) => submit(args, global).await,
-        Competition::Submissions(args) => submissions(args, global).await,
-        Competition::Status(args) => status(args, global).await,
+        Competition::Submissions(args) => interruptible(submissions(args, global)).await,
+        Competition::Status(args) => interruptible(status(args, global)).await,
     };
     result.map_err(|failure| {
         if json {

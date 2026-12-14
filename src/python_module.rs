@@ -53,6 +53,24 @@ fn client_error(error: crate::error::Error) -> PyErr {
     ClientError::new_err((error.message(),))
 }
 
+/// A `ClientError` for a GraphQL request that failed, with the HTTP `status`
+/// the platform answered with, if it was an error status.
+fn graphql_request_error(error: aqora_client::Error) -> PyErr {
+    let status = match &error {
+        aqora_client::Error::BadStatus(status) => Some(status.as_u16()),
+        _ => None,
+    };
+    let err = ClientError::new_err((error.to_string(),));
+    if let Some(status) = status {
+        Python::attach(|py| {
+            if let Err(setattr_error) = err.value(py).setattr("status", status) {
+                tracing::warn!("Could not set ClientError.status: {setattr_error}");
+            }
+        });
+    }
+    err
+}
+
 fn program_format(value: u16) -> PyResult<qio::QuantumProgramSerializationFormat> {
     let unknown = || {
         PyValueError::new_err(format!(
@@ -397,7 +415,7 @@ impl PyClient {
                 .client
                 .send_raw(body)
                 .await
-                .map_err(|error| ClientError::new_err((error.to_string(),)))?;
+                .map_err(graphql_request_error)?;
 
             Python::attach(move |py| {
                 let py_json = py_json.bind(py);
