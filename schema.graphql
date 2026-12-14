@@ -4480,7 +4480,9 @@ type Subscription {
 	providerJobStatus(id: ID!): ProviderJob!
 	"""
 	The competition's submissions as their evaluations change, e.g. to
-	keep a leaderboard live.
+	keep a leaderboard live. As `Competition.submissions` lists them, those
+	out of the running (rejected, failed or disqualified) only reach the
+	host, the jury and their own competitor.
 	"""
 	updatedSubmissions(competitionId: ID!): Submission!
 	"""
