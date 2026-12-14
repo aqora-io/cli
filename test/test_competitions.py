@@ -56,7 +56,13 @@ class FakePlatform:
             def do_POST(self) -> None:
                 length = int(self.headers.get("Content-Length", 0))
                 request = json.loads(self.rfile.read(length))
-                platform.requests.append({"path": self.path, "body": request})
+                platform.requests.append(
+                    {
+                        "path": self.path,
+                        "body": request,
+                        "token": self.headers.get("X-Aqora-Evaluation-Token"),
+                    }
+                )
                 if platform.responses:
                     status, body = platform.responses.pop(0)
                 else:
@@ -79,6 +85,9 @@ class FakePlatform:
 
     def variables(self, index: int = -1) -> Dict[str, Any]:
         return self.requests[index]["body"]["variables"]
+
+    def token(self, index: int = -1) -> Optional[str]:
+        return self.requests[index]["token"]
 
 
 @pytest.fixture
@@ -758,11 +767,12 @@ def test_report_payload(platform):
     assert harness.report(context, outcome) == "PASSED"
     (request,) = platform.requests
     assert request["path"] == "/graphql"
+    # In a header, never a GraphQL argument.
+    assert request["token"] == "secret-token"
     body = request["body"]
     assert "reportEvaluation(" in body["query"]
     assert body["variables"] == {
         "id": "RXZhbHVhdGlvbjox",
-        "token": "secret-token",
         "accepted": True,
         "message": "ok",
         "metrics": {"fidelity": 0.5, "depth": 3},
@@ -908,7 +918,6 @@ def test_end_to_end_plain(tmp_path, platform):
     assert result.returncode == 0, result.stderr
     assert platform.variables() == {
         "id": "RXZhbHVhdGlvbjox",
-        "token": "secret-token",
         "accepted": True,
         "message": "Looks good",
         "metrics": {"fidelity": 0.5, "depth": 17},
@@ -967,7 +976,7 @@ def test_end_to_end_secrets_leave_the_environment(tmp_path, platform):
     seen = json.loads(platform.variables()["message"])
     assert seen == {"own": [None] * 3, "child": [None] * 3}
     # The harness still reported with them.
-    assert platform.variables()["token"] == "secret-token"
+    assert platform.token() == "secret-token"
     assert platform.variables()["id"] == "RXZhbHVhdGlvbjox"
 
 
@@ -1254,3 +1263,8 @@ def test_wait_retries_transient_polling_errors(monkeypatch):
     with pytest.raises(ClientError):
         submission.wait(poll_interval=0)
     assert not polls
+
+
+def test_an_unknown_protocol_is_refused(platform):
+    with pytest.raises(SystemExit, match="update the `aqora`"):
+        harness.read_context(environ(platform, AQORA_EVALUATION_PROTOCOL="2"))

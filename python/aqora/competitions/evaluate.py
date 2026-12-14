@@ -125,20 +125,25 @@ METRIC_TYPES: Dict[str, type] = {
 REPORT_EVALUATION_MUTATION = """
 mutation ReportEvaluation(
   $id: ID!,
-  $token: String!,
   $accepted: Boolean!,
   $message: String,
   $metrics: JSON,
 ) {
   reportEvaluation(
     evaluationId: $id,
-    token: $token,
     accepted: $accepted,
     message: $message,
     metrics: $metrics,
   )
 }
 """
+
+# The header the evaluation's token goes in.
+EVALUATION_TOKEN_HEADER = "X-Aqora-Evaluation-Token"
+
+# The versions of the platform's evaluation protocol (AQORA_EVALUATION_PROTOCOL)
+# this harness speaks.
+SUPPORTED_PROTOCOLS = frozenset({"1"})
 
 # Waits between report attempts after a transient failure.
 RETRY_DELAYS: Sequence[float] = (1.0, 2.0, 4.0, 8.0, 16.0)
@@ -300,6 +305,12 @@ def read_context(environ: Optional[Mapping[str, str]] = None) -> EvaluationConte
     """The evaluation the platform asks for, from the environment."""
     if environ is None:
         environ = os.environ
+    protocol = environ.get("AQORA_EVALUATION_PROTOCOL", "1").strip()
+    if protocol not in SUPPORTED_PROTOCOLS:
+        _fail(
+            f"This version of aqora can't evaluate for the platform (evaluation protocol "
+            f"{protocol}): update the `aqora` the evaluator notebook depends on"
+        )
     steps = frozenset(
         step.strip().lower() for step in _env(environ, "AQORA_EVALUATION_STEPS").split(",")
     )
@@ -700,7 +711,7 @@ class _Transient(Exception):
     pass
 
 
-def _post(url: str, body: bytes) -> Dict[str, Any]:
+def _post(url: str, body: bytes, token: str) -> Dict[str, Any]:
     request = urllib.request.Request(
         url,
         data=body,
@@ -709,6 +720,8 @@ def _post(url: str, body: bytes) -> Dict[str, Any]:
             "Content-Type": "application/json",
             "Accept": "application/json",
             "User-Agent": "aqora-evaluator",
+            # Not a GraphQL argument, which query logs would show.
+            EVALUATION_TOKEN_HEADER: token,
         },
     )
     try:
@@ -759,7 +772,6 @@ def report(context: EvaluationContext, outcome: Outcome) -> str:
         print(f"warning: reporting to insecure host {context.aqora_url}", file=sys.stderr)
     variables: Dict[str, Any] = {
         "id": context.evaluation_id,
-        "token": context.token,
         "accepted": outcome.accepted,
         "message": outcome.message,
         "metrics": outcome.metrics if outcome.accepted else None,
@@ -775,7 +787,7 @@ def report(context: EvaluationContext, outcome: Outcome) -> str:
     attempt = 0
     while True:
         try:
-            response = _post(url, body)
+            response = _post(url, body, context.token)
             internal = _internal_errors(response)
             if internal:
                 raise _Transient(internal)
