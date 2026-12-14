@@ -581,8 +581,8 @@ mod tests {
             EvaluationResult::from_evaluations(&[errored_retry, verified.clone()]).unwrap();
         assert_eq!(result.status, "PASSED");
 
-        let reprofiling = evaluation("PROFILER", "RUNNING", true, 3, None);
-        let result = EvaluationResult::from_evaluations(&[verified, reprofiling]).unwrap();
+        let remeasuring = evaluation("MEASURE", "RUNNING", true, 3, None);
+        let result = EvaluationResult::from_evaluations(&[verified, remeasuring]).unwrap();
         assert_eq!(result.status, "RUNNING");
         assert!(!result.settled());
         assert_eq!(result.metrics, Some(json!({"depth": 3})));

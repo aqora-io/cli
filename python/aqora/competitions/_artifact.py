@@ -24,7 +24,7 @@ __all__ = ["Artifact", "ArtifactUnavailable", "Rejected"]
 
 
 class Rejected(Exception):
-    """Raise from `verify` (or `profile`) to reject a submission.
+    """Raise from `verify` (or `measure`) to reject a submission.
 
     The message is the reason shown to the contestant, e.g.
     `raise Rejected("The circuit uses more than 20 qubits")`.

@@ -111,7 +111,7 @@ def environ(platform: FakePlatform, **overrides: str) -> Dict[str, str]:
         "AQORA_EVALUATION_ID": "RXZhbHVhdGlvbjox",
         "AQORA_EVALUATION_TOKEN": "secret-token",
         "AQORA_EVALUATION_KIND": "verifier",
-        "AQORA_EVALUATION_STEPS": "verify,profile",
+        "AQORA_EVALUATION_STEPS": "verify,measure",
         "AQORA_SUBMISSION_ID": "U3VibWlzc2lvbjox",
         "AQORA_COMPETITION_ID": "Q29tcGV0aXRpb246MQ==",
         "AQORA_SUBMISSION_ARTIFACTS": json.dumps(
@@ -161,7 +161,7 @@ PLAIN_EVALUATOR = """
             raise Rejected("Not a QASM circuit")
         return "Looks good"
 
-    def profile(input: Input) -> Metrics:
+    def measure(input: Input) -> Metrics:
         return Metrics(fidelity=0.5, depth=len(input.circuit.read_bytes()))
 """
 
@@ -196,7 +196,7 @@ MARIMO_EVALUATOR = """
         return None
 
     @app.function
-    def profile(input: Input) -> Metrics:
+    def measure(input: Input) -> Metrics:
         return Metrics(fidelity=0.875, depth=depth_of(input.circuit.read_text()))
 
     @app.function
@@ -270,7 +270,7 @@ def test_artifact_needs_one_source():
 
 def test_read_context(platform):
     context = harness.read_context(environ(platform))
-    assert context.steps == {"verify", "profile"}
+    assert context.steps == {"verify", "measure"}
     assert context.graphql_url == f"{platform.url}/graphql"
     assert list(context.artifacts) == ["circuit"]
     assert context.artifacts["circuit"].content_type == "text/plain"
@@ -323,8 +323,8 @@ def test_read_context_requires(platform, name):
 def test_read_context_rejects_bad_values(platform):
     with pytest.raises(SystemExit, match="unknown evaluation step `score`"):
         harness.read_context(environ(platform, AQORA_EVALUATION_STEPS="verify,score"))
-    assert harness.read_context(environ(platform, AQORA_EVALUATION_STEPS=" Profile ")).steps == {
-        "profile"
+    assert harness.read_context(environ(platform, AQORA_EVALUATION_STEPS=" Measure ")).steps == {
+        "measure"
     }
     with pytest.raises(SystemExit, match="not JSON"):
         harness.read_context(environ(platform, AQORA_COMPETITION_METRICS="["))
@@ -339,7 +339,7 @@ def test_read_context_rejects_bad_values(platform):
 METRICS = [Metric("fidelity", "float"), Metric("depth", "integer")]
 
 
-BOTH = ("verify", "profile")
+BOTH = ("verify", "measure")
 
 
 def check(module, steps=BOTH, artifacts=("circuit",), metrics=METRICS):
@@ -358,7 +358,7 @@ def drift(tmp_path, source, **kwargs) -> str:
 def test_contract_accepts_the_plain_evaluator(tmp_path):
     evaluator = check(module_of(tmp_path, PLAIN_EVALUATOR))
     assert evaluator.input_cls.__name__ == "Input"
-    assert evaluator.verify is not None and evaluator.profile is not None
+    assert evaluator.verify is not None and evaluator.measure is not None
 
 
 def test_contract_accepts_string_annotations(tmp_path):
@@ -445,16 +445,16 @@ def test_contract_bool_is_not_int(tmp_path):
     assert message == "Metrics.depth must be annotated `bool`, not `int`"
 
 
-def test_contract_needs_profile_for_metrics(tmp_path):
-    source = PLAIN_EVALUATOR.split("def profile")[0]
+def test_contract_needs_measure_for_metrics(tmp_path):
+    source = PLAIN_EVALUATOR.split("def measure")[0]
     message = drift(tmp_path, source)
     assert message == (
-        "the notebook defines no `profile` function, but the competition has the metrics "
+        "the notebook defines no `measure` function, but the competition has the metrics "
         "`fidelity`, `depth`"
     )
 
 
-def test_contract_profiler_needs_profile(tmp_path):
+def test_contract_measure_needs_measure(tmp_path):
     source = """
         from dataclasses import dataclass
         from aqora.competitions import Artifact
@@ -468,10 +468,10 @@ def test_contract_profiler_needs_profile(tmp_path):
             fidelity: float
             depth: int
     """
-    message = drift(tmp_path, source, steps=("profile",))
-    assert message.startswith("the notebook defines no `profile` function, but the competition")
+    message = drift(tmp_path, source, steps=("measure",))
+    assert message.startswith("the notebook defines no `measure` function, but the competition")
     # Verifying alone doesn't need it.
-    assert check(module_of(tmp_path, source), steps=("verify",)).profile is None
+    assert check(module_of(tmp_path, source), steps=("verify",)).measure is None
 
 
 def test_contract_verify_is_optional(tmp_path):
@@ -501,7 +501,7 @@ def test_outcome_rejected(tmp_path, platform):
     assert outcome == harness.Outcome(accepted=False, message="Not a QASM circuit")
 
 
-def test_outcome_rejected_from_profile(tmp_path, platform):
+def test_outcome_rejected_from_measure(tmp_path, platform):
     source = PLAIN_EVALUATOR.replace(
         "return Metrics(", "raise Rejected('too deep')\n        return Metrics("
     )
@@ -509,19 +509,19 @@ def test_outcome_rejected_from_profile(tmp_path, platform):
     assert outcome == harness.Outcome(accepted=False, message="too deep")
 
 
-def test_outcome_profiler_skips_verify(tmp_path, platform):
-    outcome = run_functions(tmp_path, platform, PLAIN_EVALUATOR, steps=("profile",), body=b"garbage")
+def test_outcome_measure_skips_verify(tmp_path, platform):
+    outcome = run_functions(tmp_path, platform, PLAIN_EVALUATOR, steps=("measure",), body=b"garbage")
     assert outcome.accepted and outcome.metrics == {"fidelity": 0.5, "depth": 7}
     assert outcome.message is None
 
 
-def test_outcome_verify_only_skips_profile(tmp_path, platform):
+def test_outcome_verify_only_skips_measure(tmp_path, platform):
     source = PLAIN_EVALUATOR.replace("return Metrics(", "raise AssertionError('not called')\n        return Metrics(")
     outcome = run_functions(tmp_path, platform, source, steps=("verify",))
     assert outcome == harness.Outcome(accepted=True, message="Looks good")
 
 
-def test_outcome_without_metrics_does_not_profile(tmp_path, platform):
+def test_outcome_without_metrics_does_not_measure(tmp_path, platform):
     source = """
         from dataclasses import dataclass
         from aqora.competitions import Artifact
@@ -533,7 +533,7 @@ def test_outcome_without_metrics_does_not_profile(tmp_path, platform):
         def verify(input):
             return None
 
-        def profile(input):
+        def measure(input):
             raise AssertionError("not called")
     """
     outcome = run_functions(tmp_path, platform, source, metrics=[])
@@ -578,7 +578,7 @@ def test_outcome_bad_metrics(tmp_path, platform, returned, expected):
     )
     with pytest.raises(SystemExit) as error:
         run_functions(tmp_path, platform, source)
-    assert str(error.value.code).startswith("profile returned an invalid value for the metric `")
+    assert str(error.value.code).startswith("measure returned an invalid value for the metric `")
     assert str(error.value.code).endswith(expected)
 
 
@@ -589,12 +589,12 @@ def test_outcome_int_metric_for_float_is_converted(tmp_path, platform):
     assert isinstance(outcome.metrics["fidelity"], float)
 
 
-def test_outcome_profile_must_return_metrics(tmp_path, platform):
+def test_outcome_measure_must_return_metrics(tmp_path, platform):
     source = PLAIN_EVALUATOR.replace(
         "return Metrics(fidelity=0.5, depth=len(input.circuit.read_bytes()))",
         "return {'fidelity': 0.5, 'depth': 1}",
     )
-    with pytest.raises(SystemExit, match="profile must return a `Metrics` instance, not dict"):
+    with pytest.raises(SystemExit, match="measure must return a `Metrics` instance, not dict"):
         run_functions(tmp_path, platform, source)
 
 
@@ -1017,7 +1017,7 @@ def test_marimo_exception_points_at_the_notebook(tmp_path, platform, marimo):
     result = run_module(notebook, environ(platform), tmp_path)
     assert result.returncode == 1
     last = result.stderr.strip().splitlines()[-1]
-    assert last.startswith("profile raised ZeroDivisionError: division by zero (evaluator.py, line ")
+    assert last.startswith("measure raised ZeroDivisionError: division by zero (evaluator.py, line ")
     assert not platform.requests
 
 
@@ -1038,15 +1038,15 @@ def test_evaluation_result_from_evaluations():
     assert result == EvaluationResult("PASSED", "ok", {"depth": 3}, "VERIFIER")
     assert result.settled
 
-    reprofiling = {
-        "kind": "PROFILER",
+    remeasuring = {
+        "kind": "MEASURE",
         "status": "RUNNING",
         "message": None,
         "metrics": None,
         "latest": True,
         "createdAt": "2026-01-02T00:00:00Z",
     }
-    result = EvaluationResult.from_evaluations([verified, reprofiling])
+    result = EvaluationResult.from_evaluations([verified, remeasuring])
     assert result.status == "RUNNING" and not result.settled
     assert result.metrics == {"depth": 3}
 

@@ -12,11 +12,11 @@ Its contract with the competition:
   `float`, `bool` or `str` after the metric's kind.
 - `verify(input)`: accepts the submission by returning (optionally a message
   for the contestant), rejects it by raising `Rejected(reason)`.
-- `profile(input) -> Metrics`: measures the submission.
+- `measure(input) -> Metrics`: measures the submission.
 
 `AQORA_EVALUATION_STEPS` says which of them the run calls: `verify`,
-`profile`, or `verify,profile` (profiling only a submission `verify`
-accepted). Profiling only happens for a competition with metrics.
+`measure`, or `verify,measure` (measuring only a submission `verify`
+accepted). Measuring only happens for a competition with metrics.
 
 Exit statuses (the platform runs this as a kubimo NotebookJob in module mode):
 
@@ -151,7 +151,7 @@ REPORT_TIMEOUT = 60.0
 
 
 #: The steps a run may take.
-STEPS = frozenset({"verify", "profile"})
+STEPS = frozenset({"verify", "measure"})
 
 
 @dataclasses.dataclass(frozen=True)
@@ -470,7 +470,7 @@ class Evaluator:
     input_cls: Optional[type]
     metrics_cls: Optional[type]
     verify: Optional[Callable[..., Any]]
-    profile: Optional[Callable[..., Any]]
+    measure: Optional[Callable[..., Any]]
     path: Optional[Path] = None
 
 
@@ -513,11 +513,11 @@ def check_contract(
         )
 
     verify = _function(module, "verify")
-    profile = _function(module, "profile")
-    if profile is None and "profile" in steps:
+    measure = _function(module, "measure")
+    if measure is None and "measure" in steps:
         if metrics:
             _out_of_date(
-                f"the notebook defines no `profile` function, but the competition "
+                f"the notebook defines no `measure` function, but the competition "
                 f"has the metrics {_names([metric.name for metric in metrics])}"
             )
     file = getattr(module, "__file__", None)
@@ -525,7 +525,7 @@ def check_contract(
         input_cls=input_cls,
         metrics_cls=metrics_cls,
         verify=verify,
-        profile=profile,
+        measure=measure,
         path=Path(file).resolve() if file else None,
     )
 
@@ -597,7 +597,7 @@ def _make_input(input_cls: type, artifacts: Mapping[str, Artifact], path: Option
 def _metric_value(metric: Metric, value: Any) -> Any:
     def invalid(expected: str) -> "typing.NoReturn":
         _fail(
-            f"profile returned an invalid value for the metric `{metric.name}`: "
+            f"measure returned an invalid value for the metric `{metric.name}`: "
             f"expected {expected}, got {value!r}"
         )
 
@@ -669,12 +669,12 @@ def _evaluate(
                 )
             message = verdict or None
         reported: Optional[Dict[str, Any]] = None
-        if "profile" in steps and metrics and evaluator.profile is not None:
-            measured = _call("profile", evaluator.profile, value, evaluator.path)
+        if "measure" in steps and metrics and evaluator.measure is not None:
+            measured = _call("measure", evaluator.measure, value, evaluator.path)
             assert evaluator.metrics_cls is not None
             if not isinstance(measured, evaluator.metrics_cls):
                 _fail(
-                    "profile must return a `Metrics` instance, not "
+                    "measure must return a `Metrics` instance, not "
                     f"{type(measured).__name__}"
                 )
             reported = {

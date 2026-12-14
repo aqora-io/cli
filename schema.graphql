@@ -772,13 +772,13 @@ type Competition implements ForumOwner & Subscribable & Node & Taggable & Reward
 	"""
 	evaluatorWorkspace: Workspace
 	"""
-	The notebook verifying and profiling submissions.
+	The notebook verifying and measuring submissions.
 	"""
 	evaluator: CompetitionEvaluator
 	"""
 	The source of an evaluator notebook for the competition's current
 	artifacts and metrics: a marimo notebook declaring them as the `Input`
-	and `Metrics` dataclasses, with `verify` and `profile` functions to
+	and `Metrics` dataclasses, with `verify` and `measure` functions to
 	implement. A starting point, or the up-to-date types to paste into an
 	evaluator after the artifacts or metrics changed.
 	"""
@@ -937,7 +937,7 @@ type CompetitionEdge {
 
 """
 The notebook of a published workspace version that evaluates submissions:
-its `verify` function accepts or rejects them, its `profile` function
+its `verify` function accepts or rejects them, its `measure` function
 measures their metrics.
 """
 type CompetitionEvaluator {
@@ -1995,17 +1995,17 @@ type Evaluation implements Node {
 enum EvaluationKind {
 	"""
 	The evaluator's `verify` accepting or rejecting the submission. When
-	the submission is evaluated in full, its `profile` then measures the
+	the submission is evaluated in full, its `measure` then measures the
 	metrics of an accepted submission in the same run, recorded as a
-	`PROFILER` evaluation.
+	`MEASURE` evaluation.
 	"""
 	VERIFIER
 	"""
-	The metrics of an accepted submission, as the evaluator's `profile`
+	The metrics of an accepted submission, as the evaluator's `measure`
 	measured them: in a full evaluation, or on its own (e.g. after the
 	evaluator changed).
 	"""
-	PROFILER
+	MEASURE
 }
 
 enum EvaluationStatus {
@@ -4205,12 +4205,12 @@ type Submission implements Node {
 	The current metrics of the submission, as the competition's evaluator
 	measured them.
 	"""
-	profile: Evaluation
+	measurement: Evaluation
 	"""
 	The weighted sum of the competition's weighted metrics and of the
 	jury's mean score (out of 100), see `CompetitionMetric.weight` and
 	`Competition.juryWeight`; higher is better. None until all of them
-	are known (the submission is accepted and profiled, and reviewed when
+	are known (the submission is accepted and measured, and reviewed when
 	the jury's score counts), and to whoever doesn't see the
 	competition's private results (`Competition.viewerSeesPrivateResults`).
 	"""
@@ -4688,8 +4688,8 @@ input UpdateCompetitionSubmissionSettingsInput {
 	"""
 	maxSubmissionsPerDay: Int
 	"""
-	The notebook verifying and profiling submissions (see
-	`Competition.evaluatorTemplate`). Changing it profiles every accepted
+	The notebook verifying and measuring submissions (see
+	`Competition.evaluatorTemplate`). Changing it measures every accepted
 	submission again, and evaluates in full those never evaluated or
 	whose evaluation erred.
 	"""

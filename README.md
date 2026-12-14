@@ -107,7 +107,7 @@ print(submission.evaluation, submission.score)
 
 Hosts write an evaluator notebook, which the platform runs on each submission
 with `python -m aqora.competitions.evaluate` (see its docstring for the
-contract: `Input`, `Metrics`, `verify`, `profile`). An evaluator must never
+contract: `Input`, `Metrics`, `verify`, `measure`). An evaluator must never
 execute submitted code (no `exec`, `import`, `pickle.load` or running of
 submitted files): it reads, parses and measures them only.
 
