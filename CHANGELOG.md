@@ -2,6 +2,12 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v0.40.1 - 2026-12-16
+#### Bug Fixes
+- (**pair**) run marimo pair execute at the runner's marimo version - (e015def) - Julian Popescu
+
+- - -
+
 ## v0.40.0 - 2026-12-09
 #### Features
 - git credential and setup - (65731f7) - Antoine Chauvin
