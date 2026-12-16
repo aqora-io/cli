@@ -29,7 +29,8 @@ pub struct Pair {
     /// The notebook to open, defaulting to the workspace's overview notebook
     #[arg(long)]
     notebook: Option<String>,
-    /// The marimo session to target, defaulting to the one live session
+    /// The marimo session to target, by the id marimo's pairing dialog or
+    /// `marimo pair list` shows, defaulting to the one live session
     #[arg(long)]
     session: Option<String>,
     /// Pair with Claude Code instead of the first agent found
@@ -129,12 +130,14 @@ pub async fn pair(args: Pair, global: GlobalArgs) -> Result<()> {
     }
 
     let session = session::choose(args.session.as_deref(), &live)?;
+    let marimo_version = sessions.version().await;
     let prompt = build_prompt(
         &editor,
         &token_path,
         docs_path.as_deref(),
         &editor_page,
         session,
+        marimo_version.as_deref(),
     );
     match agent {
         Some(agent) => {

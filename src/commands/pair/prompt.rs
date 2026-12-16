@@ -7,6 +7,7 @@ use url::Url;
 
 use crate::error::Result;
 
+use super::session::LiveSession;
 use super::target::PairEditor;
 
 /// The whole documentation site as one markdown file, for the agent to read.
@@ -20,30 +21,58 @@ fn quote(value: impl std::fmt::Display) -> String {
     format!("'{}'", value.to_string().replace('\'', r"'\''"))
 }
 
-/// `session` is the one session to target, when there is exactly one; the
-/// scripts resolve it themselves otherwise. `docs_path` is the downloaded
-/// documentation, when the download worked; the agent is sent to the URL
-/// otherwise.
+/// `uvx` runs `marimo` at the runner's version, so the client speaks the
+/// runner's protocol whatever is installed locally. A version that is not a
+/// plain release string runs the latest instead.
+fn marimo_command(version: Option<&str>) -> String {
+    match version {
+        Some(version)
+            if !version.is_empty()
+                && version
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '-')) =>
+        {
+            format!("uvx marimo@{version}")
+        }
+        _ => "uvx marimo".to_string(),
+    }
+}
+
+/// `session` is the one session to target, when there is exactly one; marimo
+/// resolves it itself otherwise. `docs_path` is the downloaded documentation,
+/// when the download worked; the agent is sent to the URL otherwise.
+/// `marimo_version` is the runner's.
 pub fn build_prompt(
     editor: &PairEditor,
     token_path: &Path,
     docs_path: Option<&Path>,
     editor_page: &Url,
-    session: Option<&str>,
+    session: Option<&LiveSession>,
+    marimo_version: Option<&str>,
 ) -> String {
-    let session_flag = session
-        .map(|id| format!(" --session {}", quote(id)))
-        .unwrap_or_default();
+    let marimo = marimo_command(marimo_version);
+    let (selector, selector_flag) = match session {
+        Some(LiveSession {
+            notebook_id: Some(id),
+            ..
+        }) => (format!(" --notebook {}", quote(id)), "--notebook"),
+        Some(session) => (
+            format!(" --session {}", quote(&session.stable_id)),
+            "--session",
+        ),
+        None => (String::new(), ""),
+    };
     let execute_cmd = format!(
-        "execute-code.sh --url {}{session_flag}",
-        quote(&editor.base_url)
+        "{marimo} pair execute --url {}{selector} --token-file {}",
+        quote(&editor.base_url),
+        quote(token_path.display()),
     );
-    // The id is current now, but marimo renames a session when the browser
-    // reconnects, so the agent needs a way out.
+    // The notebook may close, or reopen as another session, while the agent
+    // works, so the agent needs a way out.
     let session_hint = if session.is_some() {
-        " If the script reports the session id is stale, drop --session and try again."
+        format!(" If marimo reports that {selector_flag} matches nothing, drop it and try again.")
     } else {
-        ""
+        String::new()
     };
     let docs = match docs_path {
         Some(path) => format!("saved at {}", quote(path.display())),
@@ -54,10 +83,9 @@ pub fn build_prompt(
 
 Connect to the notebook at: {base_url}
 
-Use `{execute_cmd}` from the marimo-pair skill to execute code in the notebook.
-
-An auth token is stored at {token_path}. Pass it via `{execute_cmd} \
---token \"$(cat {quoted_token_path})\"`.
+Run `{marimo} pair --help` first. Use `{marimo}` for all marimo commands, and execute code \
+in the notebook with `{execute_cmd}`. That file holds the notebook's auth token: pass it as \
+--token-file, never read it into the prompt or a command.
 
 The notebook must be open in a browser for a session to exist. If the server reports no \
 active sessions, ask the user to open {editor_page} and then try again.{session_hint}
@@ -77,8 +105,6 @@ does the same.
 Once you are connected, send a fun toast (mo.status.toast(...)) to the user inside marimo \
 letting them know you're ready to pair.",
         base_url = editor.base_url,
-        token_path = token_path.display(),
-        quoted_token_path = quote(token_path.display()),
         editor_page = editor_page,
     )
 }
@@ -171,6 +197,14 @@ fn open_private(path: &Path) -> Result<std::fs::File> {
 mod tests {
     use super::*;
 
+    fn session(key: &str, stable_id: &str, notebook_id: Option<&str>) -> LiveSession {
+        LiveSession {
+            key: key.into(),
+            stable_id: stable_id.into(),
+            notebook_id: notebook_id.map(Into::into),
+        }
+    }
+
     fn editor(base_url: &str) -> PairEditor {
         PairEditor {
             base_url: Url::parse(base_url).unwrap(),
@@ -192,6 +226,7 @@ mod tests {
             Some(Path::new("/tmp/it's dir/aqora-docs.md")),
             &editor_page(),
             None,
+            None,
         );
 
         assert!(
@@ -199,10 +234,11 @@ mod tests {
             "{prompt}"
         );
         assert!(
-            prompt.contains(r#"cat '/tmp/it'\''s dir/token.txt'"#),
+            prompt.contains(r#"--token-file '/tmp/it'\''s dir/token.txt'"#),
             "{prompt}"
         );
         assert!(!prompt.contains("--session"), "{prompt}");
+        assert!(!prompt.contains("--notebook"), "{prompt}");
         assert!(
             prompt.contains(r#"'/tmp/it'\''s dir/aqora-docs.md'"#),
             "{prompt}"
@@ -218,6 +254,7 @@ mod tests {
             None,
             &editor_page(),
             None,
+            None,
         );
 
         assert!(prompt.contains(DOCS_URL), "{prompt}");
@@ -231,6 +268,7 @@ mod tests {
             Path::new("/tmp/token.txt"),
             None,
             &editor_page(),
+            None,
             None,
         );
 
@@ -248,6 +286,7 @@ mod tests {
             None,
             &editor_page(),
             None,
+            None,
         );
         assert!(prompt.contains("PEP 723 header"), "{prompt}");
         assert!(prompt.contains("If `import aqora` fails"), "{prompt}");
@@ -264,19 +303,73 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&docs_path).unwrap(), "# aqora");
     }
 
+    /// marimo 0.25 knows sessions by their stable id alone.
     #[test]
-    fn commands_carry_the_session_when_it_is_known() {
+    fn commands_carry_the_stable_session_id_when_it_is_known() {
         let prompt = build_prompt(
             &editor("http://host/runner/abc/"),
             Path::new("/tmp/token.txt"),
             None,
             &editor_page(),
-            Some("s_1"),
+            Some(&session("s_1", "st_1", None)),
+            None,
         );
 
-        // Both the bare command and the one with the token target the session.
-        assert_eq!(prompt.matches("--session 's_1'").count(), 2, "{prompt}");
-        assert!(prompt.contains("stale"), "{prompt}");
+        assert!(
+            prompt.contains("pair execute --url 'http://host/runner/abc/' --session 'st_1' "),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("'s_1'"), "{prompt}");
+        assert!(prompt.contains("drop it and try again"), "{prompt}");
+    }
+
+    /// marimo 0.26 targets the notebook, which outlives any one session.
+    #[test]
+    fn commands_carry_the_notebook_when_the_runner_names_it() {
+        let prompt = build_prompt(
+            &editor("http://host/runner/abc/"),
+            Path::new("/tmp/token.txt"),
+            None,
+            &editor_page(),
+            Some(&session("s_1", "st_1", Some("nb_1"))),
+            None,
+        );
+
+        assert!(prompt.contains("--notebook 'nb_1'"), "{prompt}");
+        assert!(!prompt.contains("--session"), "{prompt}");
+    }
+
+    #[test]
+    fn commands_run_marimo_at_the_runners_version() {
+        let prompt = build_prompt(
+            &editor("http://host/runner/abc/"),
+            Path::new("/tmp/token.txt"),
+            None,
+            &editor_page(),
+            None,
+            Some("0.26.1"),
+        );
+
+        assert!(
+            prompt.contains("Run `uvx marimo@0.26.1 pair --help` first"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("`uvx marimo@0.26.1 pair execute --url "),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("execute-code.sh"), "{prompt}");
+    }
+
+    #[test]
+    fn commands_run_the_latest_marimo_without_a_plain_version() {
+        assert_eq!(marimo_command(None), "uvx marimo");
+        assert_eq!(marimo_command(Some("")), "uvx marimo");
+        assert_eq!(marimo_command(Some("0.26.1; rm -rf ~")), "uvx marimo");
+        assert_eq!(
+            marimo_command(Some("0.26.1.dev3+g1f32ac1")),
+            "uvx marimo@0.26.1.dev3+g1f32ac1"
+        );
     }
 
     #[test]
