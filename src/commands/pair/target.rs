@@ -180,8 +180,8 @@ pub struct PairEditor {
     pub editor_page_id: String,
 }
 
-/// The platform hands back `{host}/runner/{id}/?file=…&access_token=…`; the
-/// marimo-pair scripts want the bare base URL plus the token as a header.
+/// The platform hands back `{host}/runner/{id}/?file=…&access_token=…`;
+/// `marimo pair` wants the bare base URL, and the token on its own.
 fn split_url_and_token(mut url: Url) -> Result<(Url, String)> {
     let token = url
         .query_pairs()
