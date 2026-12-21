@@ -3,6 +3,7 @@ mod commands;
 mod credentials;
 mod dialog;
 mod dirs;
+mod dotenv;
 mod download;
 mod error;
 mod fs_lock;

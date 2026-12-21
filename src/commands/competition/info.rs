@@ -40,6 +40,8 @@ pub async fn info(args: Info, global: GlobalArgs) -> CommandResult {
                 "username": competitor.username,
             })),
             "quota": competition.viewer_submission_quota,
+            "kitUrl": competition.kit_url,
+            "kitKey": competition.viewer_kit_key,
         }));
     }
 
@@ -82,11 +84,19 @@ pub async fn info(args: Info, global: GlobalArgs) -> CommandResult {
     } else {
         println!("Artifacts:");
         let mut table = global.table();
-        table.set_header(vec!["Name", "Content type", "Description"]);
+        table.set_header(vec![
+            "Name",
+            "Content type",
+            "Required",
+            "Evaluated",
+            "Description",
+        ]);
         for artifact in &competition.artifacts {
             table.add_row(vec![
                 artifact.name.clone(),
                 artifact.content_type.clone(),
+                yes_no(!artifact.optional),
+                yes_no(artifact.evaluated),
                 artifact.description.clone().unwrap_or_default(),
             ]);
         }
@@ -114,19 +124,36 @@ pub async fn info(args: Info, global: GlobalArgs) -> CommandResult {
         println!("{table}");
     }
 
+    if competition.kit_url.is_some() {
+        println!();
+        match &competition.viewer_kit_key {
+            Some(key) => println!(
+                "Kit: your key was created at {} and is valid {}",
+                key.created_at.to_rfc3339(),
+                key.expires_at
+                    .map(|at| format!("until {}", at.to_rfc3339()))
+                    .unwrap_or_else(|| "until it is replaced".into())
+            ),
+            None => println!("Kit: not downloaded (or its key expired)"),
+        }
+        println!(
+            "Evaluate submissions locally with: aqora competition kit {}",
+            competition.slug
+        );
+    }
+
     if !competition.artifacts.is_empty() {
-        let artifacts = competition
-            .artifacts
-            .iter()
-            .map(|artifact| format!(" --artifact {}=PATH", artifact.name))
-            .collect::<String>();
         println!();
         println!(
-            "Submit with: aqora competition submit {}{artifacts}",
+            "Submit with: aqora competition submit {} DIR (a directory holding the files above, named as listed)",
             competition.slug
         );
     }
     Ok(())
+}
+
+fn yes_no(value: bool) -> String {
+    if value { "yes" } else { "no" }.to_string()
 }
 
 /// A GraphQL enum value, lowercased: `HIGHER_IS_BETTER` -> `higher is better`.

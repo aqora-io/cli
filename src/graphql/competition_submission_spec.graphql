@@ -10,6 +10,8 @@ query CompetitionSubmissionSpec($slug: String!) {
       name
       contentType
       description
+      evaluated
+      optional
     }
     metrics {
       name
@@ -21,6 +23,11 @@ query CompetitionSubmissionSpec($slug: String!) {
       __typename
       id
       username
+    }
+    kitUrl
+    viewerKitKey {
+      createdAt
+      expiresAt
     }
     viewerSubmissionQuota {
       limit

@@ -195,6 +195,7 @@ dependencies = [
  "url",
  "uuid",
  "which 6.0.3",
+ "zip",
 ]
 
 [[package]]

@@ -1,16 +1,16 @@
 """Aqora competitions: evaluator notebooks and submissions.
 
-A competition's evaluator notebook imports `Artifact` and `Rejected` from
-here; the platform runs it with `python -m aqora.competitions.evaluate`.
-Contestants submit with `submit`.
+The platform runs a competition's evaluator notebook with
+`python -m aqora.competitions.evaluate`, which calls its `verify` and
+`measure` functions on the directory of a submission's files. Evaluators may
+raise `Rejected` from here, or define their own. Contestants submit with
+`submit`.
 """
 
-from ._artifact import Artifact, ArtifactUnavailable, Rejected
+from ._rejected import Rejected
 from ._submit import EvaluationResult, Submission, SubmissionError, submit
 
 __all__ = [
-    "Artifact",
-    "ArtifactUnavailable",
     "EvaluationResult",
     "Rejected",
     "Submission",

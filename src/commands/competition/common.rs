@@ -180,7 +180,7 @@ impl Failure {
                 None => "Submit again tomorrow.".to_string(),
             },
             "MISSING_SUBMISSION_ARTIFACTS" | "UNKNOWN_COMPETITION_ARTIFACT" => {
-                "Pass every artifact listed by `aqora competition info <slug>` with --artifact NAME=PATH.".to_string()
+                "Submit a directory holding the artifacts listed by `aqora competition info <slug>`, named after them, or pass each with --artifact NAME=PATH.".to_string()
             }
             "NOT_A_COMPETITION_MEMBER" => {
                 "Join the competition on aqora first.".to_string()

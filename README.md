@@ -86,10 +86,30 @@ Submit to a competition from the command line:
 
 ```bash
 aqora competition info <slug>                    # artifacts, metrics, deadline, submissions left today
-aqora competition submit <slug> --artifact circuit=out/circuit.qasm --wait
+aqora competition kit <slug>                     # the evaluator, to evaluate submissions locally
+aqora competition submit <slug> submission/ --wait
 aqora competition submissions <slug>             # your submissions and their results
 aqora competition status <submission-id> --wait  # one submission's evaluation
 ```
+
+A submission is a directory holding one file per artifact, named after it
+(e.g. `submission/circuit.qasm`). Every file in it but hidden ones (`.name`)
+must be an artifact of the competition; optional artifacts may be left out.
+`--artifact NAME=PATH` passes a file from elsewhere.
+
+`aqora competition kit <slug>` downloads the competition's evaluator into
+`./<slug>` (`--dir` to choose, `--force` to write into a directory that isn't
+empty), with a `.env` holding an API key of yours. Put a submission's files in
+its `submission/` directory, then run the evaluator as is (`uv run
+evaluator.py`, `python evaluator.py` or `marimo edit evaluator.py`): it
+evaluates them as aqora does, as a practice run. Never share or commit `.env`:
+downloading the kit again replaces its key.
+
+The CLI and the `aqora` Python package authenticate with an API key when one
+is given (`--api-key`, or `AQORA_API_KEY`), and with your `aqora login`
+otherwise. Without `AQORA_API_KEY` or `AQORA_URL` in the environment, they
+read them from the `.env` of the current directory, or of its nearest parent
+that has one, such as a kit's.
 
 Every command takes `--json`. A JSON error carries a `message`, a `kind`
 (`user`: something to fix on your side; `system`: the platform or the network
@@ -110,15 +130,20 @@ Or from Python:
 ```python
 from aqora.competitions import submit
 
-submission = submit("<slug>", circuit="out/circuit.qasm", wait=True)
+submission = submit("<slug>", "submission/", wait=True)
+# or each file: submit("<slug>", {"circuit.qasm": "out/circuit.qasm"})
 print(submission.evaluation, submission.score)
 ```
 
 Hosts write an evaluator notebook, which the platform runs on each submission
 with `python -m aqora.competitions.evaluate` (see its docstring for the
-contract: `Input`, `Metrics`, `verify`, `measure`). An evaluator must never
-execute submitted code (no `exec`, `import`, `pickle.load` or running of
-submitted files): it reads, parses and measures them only.
+contract): `verify(submission, practice_run=True)` accepts a submission or
+raises `Rejected` to reject it, and `measure(submission, practice_run=True)`
+returns its `Metrics`. `submission` is the directory of the submission's
+files; aqora passes `practice_run=False` when it ranks the submission. An
+evaluator must never execute submitted code (no `exec`, `import`,
+`pickle.load` or running of submitted files): it reads, parses and measures
+them only.
 
 # Contributing
 

@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use clap::Parser;
+use clap::{parser::ValueSource, CommandFactory, FromArgMatches};
 
 use crate::commands::Cli;
 
@@ -22,9 +22,19 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
-    let mut cli = Cli::parse_from(args);
+    let mut command = Cli::command();
+    let matches = command.clone().get_matches_from(args);
+    let mut cli =
+        Cli::from_arg_matches(&matches).unwrap_or_else(|err| err.format(&mut command).exit());
 
     cli.global.program_path = program_path.into();
+    // The url given on the command line or in the environment wins over
+    // `.env`'s: only the default doesn't.
+    let url_given = !matches!(
+        matches.value_source("url"),
+        None | Some(ValueSource::DefaultValue)
+    );
+    cli.global.apply_dotenv(url_given);
 
     let tokio = tokio_runtime();
     pyo3_async_runtimes::tokio::init_with_runtime(tokio).unwrap();

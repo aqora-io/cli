@@ -1,4 +1,8 @@
-use std::{collections::BTreeMap, path::PathBuf, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use aqora_client::{
     error::BoxError,
@@ -82,8 +86,13 @@ struct DeleteSubmission;
 pub struct Submit {
     /// The competition's slug
     slug: String,
-    /// An artifact to submit, as NAME=PATH (repeat for each of the
-    /// competition's artifacts; see `aqora competition info`)
+    /// A directory holding the submission's files, each named after its
+    /// artifact (e.g. `submission/`). Every file in it but hidden ones
+    /// (`.name`) must be an artifact of the competition
+    #[arg(value_name = "DIR")]
+    dir: Option<PathBuf>,
+    /// An artifact to submit, as NAME=PATH (repeat for each artifact, or
+    /// for those not in DIR; see `aqora competition info`)
     #[arg(short, long = "artifact", value_name = "NAME=PATH", value_parser = parse_artifact)]
     artifacts: Vec<(String, PathBuf)>,
     /// Wait until the submission is evaluated and print the result
@@ -225,50 +234,95 @@ async fn upload_artifact(
 struct Prepared {
     client: GraphQLClient,
     competition_id: String,
-    /// The competition's artifacts, in its order (the order `info` lists
-    /// them in).
+    /// The competition's artifacts the submission has, in its order (the
+    /// order `info` lists them in).
     expected: Vec<String>,
     /// Each artifact's path and size, by name.
     files: BTreeMap<String, (PathBuf, u64)>,
 }
 
+/// The size of the artifact `name`'s file at `path`, which must be a
+/// non-empty file.
+async fn file_size(name: &str, path: &Path) -> CommandResult<u64> {
+    let metadata = tokio::fs::metadata(path).await.map_err(|err| {
+        Failure::from(error::user(
+            &format!("Can't read artifact `{name}` at {}: {err}", path.display()),
+            "Check the path.",
+        ))
+    })?;
+    if !metadata.is_file() {
+        return Err(error::user(
+            &format!("Artifact `{name}`: {} is not a file", path.display()),
+            "Pass a file path.",
+        )
+        .into());
+    }
+    if metadata.len() == 0 {
+        return Err(Failure::user(
+            "SUBMISSION_ARTIFACT_EMPTY",
+            &format!("Artifact `{name}` is empty ({})", path.display()),
+            "Artifacts can't be empty files.",
+            [("artifact".to_string(), json!(name))]
+                .into_iter()
+                .collect(),
+        ));
+    }
+    Ok(metadata.len())
+}
+
+/// The files of the submission directory `dir`, by artifact name, and its
+/// entries that are no artifact of the competition (directories end with
+/// `/`). Hidden entries (`.name`) are left out.
+fn directory_files(
+    dir: &Path,
+    expected: &[&str],
+) -> std::io::Result<(BTreeMap<String, PathBuf>, Vec<String>)> {
+    let mut files = BTreeMap::new();
+    let mut unexpected = Vec::new();
+    let mut entries = std::fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        // Following symlinks, as uploading does.
+        let is_dir = entry.path().is_dir();
+        if !is_dir && expected.contains(&name.as_str()) {
+            files.insert(name, entry.path());
+        } else {
+            unexpected.push(if is_dir { format!("{name}/") } else { name });
+        }
+    }
+    Ok((files, unexpected))
+}
+
 /// Check the files and the competition before creating the draft.
 async fn prepare(args: &Submit, global: &GlobalArgs) -> CommandResult<Prepared> {
     // Check the files before asking anything of the platform.
-    let mut files = BTreeMap::new();
+    let mut given = BTreeMap::new();
     for (name, path) in &args.artifacts {
-        if files.contains_key(name) {
+        if given.contains_key(name) {
             return Err(Failure::user(
                 "DUPLICATE_ARTIFACT",
                 &format!("Artifact `{name}` is given more than once"),
                 "Pass each artifact once.",
-                Map::new(),
-            ));
-        }
-        let metadata = tokio::fs::metadata(path).await.map_err(|err| {
-            Failure::from(error::user(
-                &format!("Can't read artifact `{name}` at {}: {err}", path.display()),
-                "Check the path.",
-            ))
-        })?;
-        if !metadata.is_file() {
-            return Err(error::user(
-                &format!("Artifact `{name}`: {} is not a file", path.display()),
-                "Pass a file path.",
-            )
-            .into());
-        }
-        if metadata.len() == 0 {
-            return Err(Failure::user(
-                "SUBMISSION_ARTIFACT_EMPTY",
-                &format!("Artifact `{name}` is empty ({})", path.display()),
-                "Artifacts can't be empty files.",
                 [("artifact".to_string(), json!(name))]
                     .into_iter()
                     .collect(),
             ));
         }
-        files.insert(name.clone(), (path.clone(), metadata.len()));
+        let size = file_size(name, path).await?;
+        given.insert(name.clone(), (path.clone(), size));
+    }
+    if let Some(dir) = &args.dir {
+        if !dir.is_dir() {
+            return Err(error::user(
+                &format!("{} is not a directory", dir.display()),
+                "Pass the directory holding the submission's files, named after their artifacts.",
+            )
+            .into());
+        }
     }
 
     let client = global.graphql_client().await?;
@@ -279,6 +333,60 @@ async fn prepare(args: &Submit, global: &GlobalArgs) -> CommandResult<Prepared> 
         .iter()
         .map(|artifact| artifact.name.as_str())
         .collect();
+    let expected_text = if expected.is_empty() {
+        "none".to_string()
+    } else {
+        names(&expected)
+    };
+    let mut files = BTreeMap::new();
+    if let Some(dir) = &args.dir {
+        let (found, unexpected) = directory_files(dir, &expected).map_err(|err| {
+            Failure::from(error::user(
+                &format!("Can't read the directory {}: {err}", dir.display()),
+                "Check the path.",
+            ))
+        })?;
+        if !unexpected.is_empty() {
+            let unexpected: Vec<&str> = unexpected.iter().map(String::as_str).collect();
+            return Err(Failure::user(
+                "UNKNOWN_COMPETITION_ARTIFACT",
+                &format!(
+                    "{} in {} {} of the competition (it expects {expected_text})",
+                    names(&unexpected),
+                    dir.display(),
+                    if unexpected.len() == 1 {
+                        "is not an artifact"
+                    } else {
+                        "are not artifacts"
+                    },
+                ),
+                "Name each file after its artifact, and move other files out of the \
+                 directory (hidden files, starting with `.`, are left out).",
+                [("artifacts".to_string(), json!(unexpected))]
+                    .into_iter()
+                    .collect(),
+            ));
+        }
+        for (name, path) in found {
+            if given.contains_key(&name) {
+                return Err(Failure::user(
+                    "DUPLICATE_ARTIFACT",
+                    &format!(
+                        "Artifact `{name}` is both in {} and given with --artifact",
+                        dir.display()
+                    ),
+                    "Pass each artifact once.",
+                    [("artifact".to_string(), json!(name))]
+                        .into_iter()
+                        .collect(),
+                ));
+            }
+            let size = file_size(&name, &path).await?;
+            files.insert(name, (path, size));
+        }
+    }
+    files.extend(given);
+
     let unknown: Vec<&str> = files
         .keys()
         .map(String::as_str)
@@ -288,13 +396,8 @@ async fn prepare(args: &Submit, global: &GlobalArgs) -> CommandResult<Prepared> 
         return Err(Failure::user(
             "UNKNOWN_COMPETITION_ARTIFACT",
             &format!(
-                "The competition has no artifact named {} (it expects {})",
+                "The competition has no artifact named {} (it expects {expected_text})",
                 names(&unknown),
-                if expected.is_empty() {
-                    "none".to_string()
-                } else {
-                    names(&expected)
-                }
             ),
             &format!(
                 "See `aqora competition info {}` for its artifacts.",
@@ -310,23 +413,27 @@ async fn prepare(args: &Submit, global: &GlobalArgs) -> CommandResult<Prepared> 
             return Err(failure);
         }
     }
-    let missing: Vec<&str> = expected
+    let missing: Vec<&str> = competition
+        .artifacts
         .iter()
-        .copied()
-        .filter(|name| !files.contains_key(*name))
+        .filter(|artifact| !artifact.optional && !files.contains_key(&artifact.name))
+        .map(|artifact| artifact.name.as_str())
         .collect();
     if !missing.is_empty() {
         return Err(Failure::user(
             "MISSING_SUBMISSION_ARTIFACTS",
             &format!("Missing artifacts: {}", missing.join(", ")),
-            &format!(
-                "Pass {} with --artifact NAME=PATH.",
-                missing
-                    .iter()
-                    .map(|name| format!("--artifact {name}=PATH"))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            ),
+            &match &args.dir {
+                Some(dir) => format!("Put {} in {}.", names(&missing), dir.display()),
+                None => format!(
+                    "Pass {} with --artifact NAME=PATH, or a directory holding them.",
+                    missing
+                        .iter()
+                        .map(|name| format!("--artifact {name}=PATH"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                ),
+            },
             [("artifacts".to_string(), json!(missing))]
                 .into_iter()
                 .collect(),
@@ -380,7 +487,11 @@ async fn prepare(args: &Submit, global: &GlobalArgs) -> CommandResult<Prepared> 
     }
 
     Ok(Prepared {
-        expected: expected.iter().map(|name| name.to_string()).collect(),
+        expected: expected
+            .iter()
+            .filter(|name| files.contains_key(**name))
+            .map(|name| name.to_string())
+            .collect(),
         competition_id: competition.id,
         client,
         files,
@@ -568,6 +679,24 @@ mod tests {
         assert_eq!(failure.details["code"], "INTERRUPTED");
         assert_eq!(failure.details["kind"], "user");
         assert_eq!(failure.details["submission"]["deleted"], false);
+    }
+
+    #[test]
+    fn a_directory_holds_artifacts_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["circuit.qasm", "notes.txt", ".DS_Store", "report.pdf"] {
+            std::fs::write(dir.path().join(name), "x").unwrap();
+        }
+        std::fs::create_dir(dir.path().join("extra")).unwrap();
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        let (files, unexpected) =
+            directory_files(dir.path(), &["circuit.qasm", "report.pdf", "layout.json"]).unwrap();
+        assert_eq!(
+            files.keys().collect::<Vec<_>>(),
+            ["circuit.qasm", "report.pdf"]
+        );
+        assert_eq!(files["circuit.qasm"], dir.path().join("circuit.qasm"));
+        assert_eq!(unexpected, ["extra/", "notes.txt"]);
     }
 
     #[test]

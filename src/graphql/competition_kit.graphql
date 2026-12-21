@@ -1,0 +1,16 @@
+query CompetitionKit($slug: String!) {
+  competitionBySlug(slug: $slug) {
+    id
+    slug
+    title
+    kitUrl
+    evaluator {
+      notebook
+    }
+    artifacts {
+      name
+      evaluated
+      optional
+    }
+  }
+}

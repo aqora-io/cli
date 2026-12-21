@@ -772,9 +772,23 @@ type Competition implements ForumOwner & Subscribable & Node & Taggable & Reward
 	"""
 	evaluatorWorkspace: Workspace
 	"""
-	The notebook verifying and measuring submissions.
+	The notebook verifying and measuring submissions. Its workspace
+	version is the competition's kit: its members download it (see
+	`kitUrl`) or fork it, to evaluate their own submissions.
 	"""
 	evaluator: CompetitionEvaluator
+	"""
+	Where the viewer downloads the competition's kit, relative to aqora's
+	url: the evaluator's files, to evaluate submissions as aqora does,
+	with a new API key of theirs (replacing the previous one, see
+	`viewerKitKey`). Only for the host and the competition's members;
+	none without an evaluator.
+	"""
+	kitUrl: String
+	"""
+	The API key of the viewer's last kit download, if it is still valid.
+	"""
+	viewerKitKey: CompetitionKitKey
 	"""
 	The source of an evaluator notebook for the competition's current
 	artifacts and metrics: a marimo notebook declaring them as the `Input`
@@ -846,13 +860,13 @@ type Competition implements ForumOwner & Subscribable & Node & Taggable & Reward
 }
 
 """
-A file every submission to the competition must contain.
+A file a submission to the competition contains.
 """
 type CompetitionArtifact {
 	"""
-	An identifier (`^[a-z_][a-z0-9_]*$`, not a Python keyword), unique in
-	the competition (e.g. `circuit`). It names the artifact in the
-	submission mutations and is its field of the evaluator's `Input`.
+	The file's name, unique in the competition (e.g. `circuit.qasm`). It
+	names the artifact in the submission mutations, and the evaluator
+	finds the file under it in the submission's directory.
 	"""
 	name: String!
 	"""
@@ -860,13 +874,23 @@ type CompetitionArtifact {
 	"""
 	contentType: String!
 	description: String
+	"""
+	Whether the evaluator reads the file. Others (e.g. a write-up) are
+	for the jury and the host only.
+	"""
+	evaluated: Boolean!
+	"""
+	Whether a submission can be submitted without the file.
+	"""
+	optional: Boolean!
 	order: Int!
 }
 
 input CompetitionArtifactInput {
 	"""
-	An identifier (`^[a-z_][a-z0-9_]*$`, not a Python keyword), e.g.
-	`circuit`: the artifact's field of the evaluator's `Input`.
+	The file's name (`^[A-Za-z0-9][A-Za-z0-9._-]*$`), e.g. `circuit.qasm`:
+	the evaluator finds the file under it in the submission's directory.
+	Names can't differ by case only.
 	"""
 	name: String!
 	"""
@@ -874,6 +898,15 @@ input CompetitionArtifactInput {
 	"""
 	contentType: String! = "application/octet-stream"
 	description: String
+	"""
+	Whether the evaluator reads the file. Others (e.g. a write-up) are
+	for the jury and the host only.
+	"""
+	evaluated: Boolean! = true
+	"""
+	Whether a submission can be submitted without the file.
+	"""
+	optional: Boolean! = false
 }
 
 type CompetitionConnection {
@@ -946,6 +979,10 @@ type CompetitionEvaluator {
 	"""
 	notebook: String!
 	workspaceVersionId: ID!
+	"""
+	None unless the viewer can read it: the host, and the competition's
+	members, who download or fork it (see `Competition.kitUrl`).
+	"""
 	workspaceVersion: WorkspaceVersion
 }
 
@@ -988,6 +1025,14 @@ type CompetitionJuryEdge {
 	A cursor for use in pagination
 	"""
 	cursor: String!
+}
+
+"""
+A competitor's kit key of a competition, as they see it (never its secret).
+"""
+type CompetitionKitKey {
+	createdAt: DateTime!
+	expiresAt: DateTime
 }
 
 type CompetitionMembership implements Node {
@@ -2864,6 +2909,11 @@ type Mutation {
 	"""
 	refreshOrcidPapers: User!
 	"""
+	Revoke the API key of the viewer's last download of the competition's
+	kit (see `Competition.kitUrl`); whether there was one.
+	"""
+	revokeCompetitionKitKey(competitionId: ID!): Boolean!
+	"""
 	Set what a competition asks of its submissions.
 	"""
 	updateCompetitionSubmissionSettings(competitionId: ID!, input: UpdateCompetitionSubmissionSettingsInput!): Competition!
@@ -3387,6 +3437,11 @@ type Paper implements Node {
 	"""
 	assessment: PaperAssessment
 	"""
+	Steps of the paper stated in Lean and checked on pisahub, once its
+	check is done and the review found some that say what the paper says.
+	"""
+	mathCheck: PaperMathCheck
+	"""
 	Whether `requestPaperAssessment` would start an assessment: the paper
 	has none, or only a failed one, and today's budget has room.
 	"""
@@ -3468,6 +3523,34 @@ enum PaperAssessmentStatus {
 	FAILED
 }
 
+"""
+A step of a paper that an LLM stated in Lean, and Lean checked.
+"""
+type PaperCheckedStatement {
+	"""
+	Where the paper makes the claim, e.g. "Lemma 3".
+	"""
+	location: String
+	"""
+	The claim in the paper's own terms.
+	"""
+	claim: String
+	"""
+	The Lean code that states it, its proof left as `sorry`.
+	"""
+	lean: String!
+	outcome: PaperStatementOutcome!
+	fidelity: PaperStatementFidelity!
+	"""
+	The review's reading of the statement against the paper.
+	"""
+	note: String
+	"""
+	Where pisahub shows the proof, the refutation or the latest attempt.
+	"""
+	url: String!
+}
+
 type PaperConnection {
 	"""
 	Information to aid in pagination.
@@ -3488,9 +3571,10 @@ enum PaperConnectionOrder {
 	"""
 	Recent papers like the ones the viewer wrote (linked through their
 	ORCID iD or a verified email), bookmarked or opened, which count in
-	that order, leaving those out: the newest listing first, with closer
-	matches lifted. Trending when signed out, without any such papers,
-	with `bookmarked`, or when the vector index fails.
+	that order, leaving out those seen before the browsing session, which
+	ends after 30 minutes without a page or 4 hours in: the newest listing
+	first, with closer matches lifted. Trending when signed out, without
+	any such papers, with `bookmarked`, or when the vector index fails.
 	"""
 	FOR_YOU
 	"""
@@ -3551,6 +3635,21 @@ enum PaperFlagKind {
 	LOCAL_ERROR
 }
 
+"""
+Steps of a paper that an LLM stated in Lean and tried to prove or refute
+on pisahub, and that a second reading found say what the paper says.
+Automated, so a statement can misread the paper; Lean's verdict on it is
+checked.
+"""
+type PaperMathCheck {
+	statements: [PaperCheckedStatement!]!
+	model: String!
+	"""
+	The arXiv version the check read.
+	"""
+	arxivVersion: Int!
+}
+
 input PaperQueryFilters {
 	"""
 	Matches titles, arXiv and OpenAlex identifiers, and abstracts
@@ -3565,6 +3664,42 @@ input PaperQueryFilters {
 	Ignored when searching: searches are ordered by relevance.
 	"""
 	order: PaperConnectionOrder! = FOR_YOU
+}
+
+"""
+How a statement relates to the paper's own claim, as the review read it.
+"""
+enum PaperStatementFidelity {
+	"""
+	What the paper says.
+	"""
+	FAITHFUL
+	"""
+	An instance or a restriction of the paper's claim.
+	"""
+	SPECIAL_CASE
+	"""
+	More than the paper says, which holds.
+	"""
+	STRONGER
+}
+
+"""
+What Lean made of a statement.
+"""
+enum PaperStatementOutcome {
+	"""
+	Proved, and checked by Lean's kernel.
+	"""
+	HOLDS
+	"""
+	Lean's kernel checked a proof of its negation.
+	"""
+	FAILS
+	"""
+	Neither proved nor refuted.
+	"""
+	OPEN
 }
 
 """
@@ -4041,6 +4176,7 @@ enum Scope {
 	PROVIDER
 	READ_STORAGE
 	WRITE_STORAGE
+	WRITE_SUBMISSION
 }
 
 scalar Semver

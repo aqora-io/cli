@@ -2,8 +2,11 @@ use crate::{
     colors::{ColorChoice, ColorChoiceExt},
     dialog::{Confirm, FuzzySelect},
     dirs::config_home,
+    dotenv::{self, DotEnv},
     error::{self, Result},
-    graphql_client::{authenticate_client, graphql_url, unauthenticated_client, GraphQLClient},
+    graphql_client::{
+        api_key_client, authenticate_client, graphql_url, unauthenticated_client, GraphQLClient,
+    },
     progress_bar::default_spinner,
 };
 use aqora_client::ClientOptions;
@@ -11,10 +14,37 @@ use clap::Args;
 use comfy_table::Table;
 use indicatif::ProgressBar;
 use serde::Serialize;
-use std::path::PathBuf;
+use std::{path::PathBuf, str::FromStr};
 use url::Url;
 
 const HELP_HEADING: &str = "Global options";
+
+/// An API key (`aq.…`), kept out of logs.
+#[derive(Clone)]
+pub struct ApiKey(String);
+
+impl ApiKey {
+    pub fn secret(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for ApiKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ApiKey(..)")
+    }
+}
+
+impl FromStr for ApiKey {
+    type Err = String;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let value = value.trim();
+        if value.is_empty() {
+            return Err("the API key is empty".into());
+        }
+        Ok(Self(value.to_string()))
+    }
+}
 
 /// Aqora respects your privacy and follows https://consoledonottrack.com/ :
 /// when $DO_NOT_TRACK environment variable is defined, Aqora will not
@@ -38,6 +68,20 @@ pub struct GlobalArgs {
         hide = true
     )]
     pub allow_insecure_host: bool,
+    /// Authenticate with this API key (`aq.…`, e.g. the one in a competition
+    /// kit's `.env`) instead of `aqora login`'s credentials. Without it nor
+    /// $AQORA_API_KEY, the `.env` of the current directory (or of its nearest
+    /// parent with one) is read for AQORA_API_KEY and AQORA_URL
+    #[arg(
+        help_heading = HELP_HEADING,
+        long,
+        env = dotenv::API_KEY_VAR,
+        hide_env_values = true,
+        global = true,
+        value_name = "KEY"
+    )]
+    #[serde(skip_serializing)]
+    pub api_key: Option<ApiKey>,
     #[arg(
         help_heading = HELP_HEADING,
         long,
@@ -83,6 +127,26 @@ impl GlobalArgs {
         Ok(())
     }
 
+    /// Fill what the command line and the environment left out from the
+    /// nearest `.env` file: the url, unless given (`url_given`), and the API
+    /// key, if it is for that url.
+    pub fn apply_dotenv(&mut self, url_given: bool) {
+        if url_given && self.api_key.is_some() {
+            return;
+        }
+        let dotenv = DotEnv::current();
+        if !url_given {
+            if let Some(url) = &dotenv.url {
+                self.url = url.clone();
+            }
+        }
+        if self.api_key.is_none() {
+            if let Ok(url) = Url::parse(&self.url) {
+                self.api_key = dotenv.api_key_for(&url).and_then(|key| key.parse().ok());
+            }
+        }
+    }
+
     pub fn aqora_url(&self) -> Result<Url> {
         Ok(Url::parse(&self.url)?)
     }
@@ -125,6 +189,9 @@ impl GlobalArgs {
 
     pub async fn graphql_client(&self) -> Result<GraphQLClient> {
         let unauthenticated_client = self.unauthenticated_graphql_client()?;
+        if let Some(api_key) = &self.api_key {
+            return api_key_client(unauthenticated_client, api_key.secret());
+        }
         match self.config_home().await {
             Ok(config_home) => Ok(authenticate_client(config_home, unauthenticated_client).await?),
             Err(err) => {

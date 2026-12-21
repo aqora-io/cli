@@ -129,3 +129,21 @@ pub async fn authenticate_client(
     unauthenticated_client.s3_layer(creds);
     Ok(unauthenticated_client)
 }
+
+/// `unauthenticated_client`, authenticated with the API key `api_key`: aqora's
+/// own requests (GraphQL and its file urls) carry it as their bearer.
+pub fn api_key_client(
+    mut unauthenticated_client: GraphQLClient,
+    api_key: &str,
+) -> Result<GraphQLClient> {
+    let credentials =
+        crate::credentials::ApiKeyCredentials::new(unauthenticated_client.url().clone(), api_key);
+    unauthenticated_client
+        .graphql_layer(aqora_client::credentials::CredentialsLayer::new(
+            credentials.clone(),
+        ))
+        .s3_layer(aqora_client::credentials::CredentialsLayer::new(
+            credentials,
+        ));
+    Ok(unauthenticated_client)
+}

@@ -199,6 +199,17 @@ impl Client {
         Ok(res.try_into()?)
     }
 
+    /// GET `url` like `s3_get`, but without failing on an error status: the
+    /// caller reads the response, e.g. the message in an error's body.
+    pub async fn s3_get_response(&self, url: Url) -> Result<Response> {
+        self.validate_host(&url)?;
+        let request = http::Request::builder()
+            .method(http::Method::GET)
+            .uri(url.to_string())
+            .body(Body::default())?;
+        Ok(self.s3_service().oneshot(request).await?)
+    }
+
     pub async fn s3_head(&self, url: Url) -> Result<S3HeadResponse> {
         self.validate_host(&url)?;
 

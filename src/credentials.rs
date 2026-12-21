@@ -246,3 +246,45 @@ impl<S> tower::Layer<S> for CredentialsFileLayer {
         }
     }
 }
+
+/// An API key (`aq.…`, e.g. a competition kit's), sent as the bearer of
+/// aqora's own requests only, never of presigned storage urls.
+#[derive(Clone)]
+pub struct ApiKeyCredentials {
+    url: Url,
+    key: String,
+}
+
+impl ApiKeyCredentials {
+    pub fn new(url: Url, key: impl Into<String>) -> Self {
+        Self {
+            url,
+            key: key.into(),
+        }
+    }
+}
+
+impl std::fmt::Debug for ApiKeyCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApiKeyCredentials")
+            .field("url", &self.url.as_str())
+            .finish_non_exhaustive()
+    }
+}
+
+#[async_trait::async_trait]
+impl aqora_client::credentials::CredentialsProvider for ApiKeyCredentials {
+    fn authenticates(
+        &self,
+        url: &aqora_client::http::Uri,
+    ) -> Result<bool, aqora_client::error::BoxError> {
+        Ok(aqora_client::utils::host_matches(
+            &self.url,
+            &url.to_string().parse()?,
+        )?)
+    }
+
+    async fn bearer_token(&self) -> Result<Option<String>, aqora_client::error::BoxError> {
+        Ok(Some(self.key.clone()))
+    }
+}

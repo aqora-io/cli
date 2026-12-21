@@ -6,9 +6,7 @@ import dataclasses
 import os
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional, Union
-
-from ._artifact import Artifact
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Union
 
 if TYPE_CHECKING:
     from aqora import Client
@@ -20,7 +18,7 @@ __all__ = [
     "submit",
 ]
 
-ArtifactSource = Union[str, "os.PathLike[str]", bytes, bytearray, memoryview, Artifact]
+ArtifactSource = Union[str, "os.PathLike[str]", bytes, bytearray, memoryview]
 
 # S3 requires every part but the last to be at least 5 MiB.
 PART_SIZE = 10 * 1024 * 1024
@@ -65,6 +63,7 @@ query CompetitionSubmissionSpec($slug: String!) {
     artifacts {
       name
       contentType
+      optional
     }
   }
 }
@@ -386,8 +385,6 @@ def _default_client() -> "Client":
 
 
 def _chunks(source: ArtifactSource):
-    if isinstance(source, Artifact):
-        source = source.path
     if isinstance(source, (bytes, bytearray, memoryview)):
         data = bytes(source)
         for start in range(0, len(data), PART_SIZE):
@@ -403,8 +400,6 @@ def _chunks(source: ArtifactSource):
 
 
 def _source_size(name: str, source: ArtifactSource) -> int:
-    if isinstance(source, Artifact):
-        source = source.path
     if isinstance(source, (bytes, bytearray, memoryview)):
         return len(source)
     path = Path(source)
@@ -465,9 +460,37 @@ def _draft_error(error: Exception, submission_id: str, deleted: bool) -> Submiss
     return SubmissionError(message, code=code, extensions=extensions)
 
 
+def _quoted(names: List[str]) -> str:
+    return ", ".join(f"`{name}`" for name in names) or "none"
+
+
+def _directory_files(directory: Path, expected: List[str]) -> Dict[str, Path]:
+    """The files of the submission `directory`, by artifact name: every entry
+    but hidden ones (`.name`) must be the file of one of the `expected`
+    artifacts, which catches a misnamed file before it is left out."""
+    files: Dict[str, Path] = {}
+    unexpected: List[str] = []
+    for entry in sorted(directory.iterdir()):
+        if entry.name.startswith("."):
+            continue
+        if entry.name in expected and entry.is_file():
+            files[entry.name] = entry
+        else:
+            unexpected.append(entry.name + ("/" if entry.is_dir() else ""))
+    if unexpected:
+        noun = "is not an artifact" if len(unexpected) == 1 else "are not artifacts"
+        raise SubmissionError(
+            f"{_quoted(unexpected)} in {directory} {noun} of the competition "
+            f"(expected: {_quoted(expected)})",
+            code="UNKNOWN_COMPETITION_ARTIFACT",
+            extensions={"artifacts": unexpected},
+        )
+    return files
+
+
 def submit(
     competition: str,
-    artifacts: Optional[Mapping[str, ArtifactSource]] = None,
+    artifacts: Union[Mapping[str, ArtifactSource], str, "os.PathLike[str]", None] = None,
     /,
     *,
     wait: bool = False,
@@ -477,10 +500,14 @@ def submit(
 ) -> Submission:
     """Submit files to the competition with the slug `competition`.
 
-    Pass each artifact as a path, as bytes or as an `Artifact`, by name:
-    `submit("my-competition", circuit=Path("circuit.qasm"))`, or as a mapping
-    for names that aren't Python identifiers:
-    `submit("my-competition", {"circuit.qasm": "out/circuit.qasm"})`.
+    Pass a directory holding the files under their artifacts' names (see
+    `aqora competition info`): `submit("my-competition", "submission/")`.
+    Every file in it but hidden ones (`.name`) must be an artifact of the
+    competition. Or pass each artifact as a path or as bytes, in a mapping:
+    `submit("my-competition", {"circuit.qasm": "out/circuit.qasm"})`, or by
+    keyword for names that are Python identifiers:
+    `submit("my-competition", circuit=Path("circuit.qasm"))`. Keywords add to
+    a directory or a mapping.
 
     The submission is created, its artifacts uploaded and it is submitted for
     evaluation. With `wait=True`, this returns once it is evaluated (see
@@ -490,15 +517,15 @@ def submit(
     created, the draft is deleted and the `SubmissionError` names it (see
     `SubmissionError`); an interruption (`KeyboardInterrupt`) deletes it too.
     """
-    files: Dict[str, ArtifactSource] = dict(artifacts or {})
-    for name, source in named.items():
-        if name in files:
-            raise SubmissionError(
-                f"Artifact `{name}` is given twice",
-                code="DUPLICATE_ARTIFACT",
-                extensions={"artifact": name},
+    directory: Optional[Path] = None
+    if isinstance(artifacts, (str, os.PathLike)):
+        directory = Path(artifacts)
+        if not directory.is_dir():
+            raise NotADirectoryError(
+                f"{directory} is not a directory: pass the directory of the submission's "
+                "files, or a mapping of artifact names to files"
             )
-        files[name] = source
+        artifacts = None
 
     client = client or _default_client()
     spec = _send(client, COMPETITION_QUERY, slug=competition).get("competitionBySlug")
@@ -507,18 +534,37 @@ def submit(
             f"Competition `{competition}` not found", code="COMPETITION_NOT_FOUND"
         )
     expected = [artifact["name"] for artifact in spec.get("artifacts") or []]
+    required = [
+        artifact["name"]
+        for artifact in spec.get("artifacts") or []
+        if not artifact.get("optional")
+    ]
+
+    files: Dict[str, ArtifactSource] = {}
+    if directory is not None:
+        files.update(_directory_files(directory, expected))
+    for name, source in [*(artifacts or {}).items(), *named.items()]:
+        if name in files:
+            raise SubmissionError(
+                f"Artifact `{name}` is given twice",
+                code="DUPLICATE_ARTIFACT",
+                extensions={"artifact": name},
+            )
+        files[name] = source
+
     unknown = [name for name in files if name not in expected]
     if unknown:
         raise SubmissionError(
-            f"The competition has no artifact named {', '.join(f'`{n}`' for n in unknown)}"
-            f" (expected: {', '.join(f'`{n}`' for n in expected) or 'none'})",
+            f"The competition has no artifact named {_quoted(unknown)}"
+            f" (expected: {_quoted(expected)})",
             code="UNKNOWN_COMPETITION_ARTIFACT",
             extensions={"artifacts": unknown},
         )
-    missing = [name for name in expected if name not in files]
+    missing = [name for name in required if name not in files]
     if missing:
+        where = f" in {directory}" if directory is not None else ""
         raise SubmissionError(
-            f"Missing artifacts: {', '.join(missing)}",
+            f"Missing artifacts{where}: {_quoted(missing)}",
             code="MISSING_SUBMISSION_ARTIFACTS",
             extensions={"artifacts": missing},
         )
@@ -544,7 +590,8 @@ def submit(
     ]["node"]["id"]
     try:
         for name in expected:
-            _upload(client, submission_id, name, files[name])
+            if name in files:
+                _upload(client, submission_id, name, files[name])
         data = _send(client, SUBMIT_SUBMISSION_MUTATION, submissionId=submission_id)
     except BaseException as error:
         # Don't leave a half-made draft behind. This fails if it was submitted

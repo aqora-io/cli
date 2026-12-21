@@ -20,7 +20,8 @@ use url::Url;
 
 use crate::{
     dirs::config_home,
-    graphql_client::{authenticate_client, unauthenticated_client},
+    dotenv::{self, DotEnv},
+    graphql_client::{api_key_client, authenticate_client, unauthenticated_client},
     kv::{Kv, StoreObject},
     oauth2::{
         exchange_code, new_authorization_request, oauth2_workspace_client_query, spawn_first_code,
@@ -248,7 +249,9 @@ impl PyClient {
             .map_or_else(
                 || {
                     PyResult::Ok(
-                        get_environ(py, "AQORA_URL")?
+                        get_environ(py, dotenv::URL_VAR)?
+                            .filter(|url| !url.is_empty())
+                            .or_else(|| DotEnv::current().url)
                             .map_or(Cow::Borrowed("https://aqora.io"), Cow::Owned),
                     )
                 },
@@ -374,15 +377,29 @@ impl PyClient {
         })
     }
 
+    /// Authenticate with `$AQORA_API_KEY` (or the `AQORA_API_KEY` of the
+    /// nearest `.env` file, if it is for this client's url), else with
+    /// `aqora login`'s credentials.
     fn authenticate<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let config_home =
-            config_home().map_err(|error| ClientError::new_err((error.message(),)))?;
+        let api_key = match get_environ(py, dotenv::API_KEY_VAR)?.filter(|key| !key.is_empty()) {
+            Some(api_key) => Some(api_key),
+            None => DotEnv::current()
+                .api_key_for(&self.url)
+                .map(ToString::to_string),
+        };
+        // Without a key, the credentials of `aqora login`, in the config home.
+        let config_home = match api_key {
+            Some(api_key) => Err(api_key),
+            None => Ok(config_home().map_err(|error| ClientError::new_err((error.message(),)))?),
+        };
         let inner = Arc::clone(&self.inner);
         future_into_py(py, async move {
             let mut inner = inner.write().await;
-            let client = authenticate_client(config_home, inner.client.clone())
-                .await
-                .map_err(|error| ClientError::new_err((error.message(),)))?;
+            let client = match config_home {
+                Ok(config_home) => authenticate_client(config_home, inner.client.clone()).await,
+                Err(api_key) => api_key_client(inner.client.clone(), &api_key),
+            }
+            .map_err(|error| ClientError::new_err((error.message(),)))?;
             *inner = PyClientInner {
                 client,
                 authenticated: true,
