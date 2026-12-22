@@ -3593,6 +3593,10 @@ type PassKey {
 	"""
 	createdAt: DateTime!
 	"""
+	When was the passkey used for the last time.
+	"""
+	lastUsedAt: DateTime
+	"""
 	Humain readable name given to the passkey.
 	"""
 	label: String!

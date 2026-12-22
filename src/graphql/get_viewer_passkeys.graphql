@@ -1,0 +1,15 @@
+query GetViewerPasskeys($limit: Int) {
+  viewer {
+    __typename
+    ... on User {
+      passkeys(first: $limit) {
+        nodes {
+          id
+          label
+          createdAt
+          lastUsedAt
+        }
+      }
+    }
+  }
+}
