@@ -1,0 +1,5 @@
+mutation FinishPasskeyRegistration($ceremony: UUID!, $credential: JSON!) {
+  finishRegistration(ceremony: $ceremony, credential: $credential) {
+    label
+  }
+}

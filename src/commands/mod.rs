@@ -12,6 +12,7 @@ mod login;
 mod model;
 mod new;
 mod pair;
+mod passkey;
 mod python;
 mod remove;
 mod shell;
@@ -38,6 +39,7 @@ use login::{login, Login};
 use model::{model, Model};
 use new::{new, New};
 use pair::{pair, Pair};
+use passkey::{passkey, Passkey};
 use python::{python, Python};
 use remove::{remove, Remove};
 use shell::{shell, Shell};
@@ -108,6 +110,10 @@ pub enum Commands {
         #[command(subcommand)]
         args: Git,
     },
+    Passkey {
+        #[command(subcommand)]
+        args: Passkey,
+    },
 }
 
 impl Cli {
@@ -140,6 +146,7 @@ impl Cli {
                 Commands::Info(args) => info(args, global).await,
                 Commands::Add(args) => add(args, global).await,
                 Commands::Remove(args) => remove(args, global).await,
+                Commands::Passkey { args } => passkey(args, global).await,
             }
         };
         tokio::select! {

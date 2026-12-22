@@ -1,0 +1,6 @@
+mutation StartPasskeyRegistration($label: String!) {
+  startRegistration(label: $label) {
+    ceremony
+    options
+  }
+}

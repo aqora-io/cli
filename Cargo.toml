@@ -125,6 +125,7 @@ tower = "0.5.2"
 tower-http = { version = "0.6.6", features = ["set-header", "trace"] }
 semver = { version = "1.0.26", features = ["serde"] }
 slug = "0.1.6"
+webauthn-authenticator-rs = { version = "0.6.3", features = ["qrcode", "ui-cli", "usb"] }
 
 [build-dependencies]
 toml_edit = "0.22"
