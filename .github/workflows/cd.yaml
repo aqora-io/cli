@@ -39,7 +39,7 @@ jobs:
           sccache: "true"
           manylinux: auto
           docker-options: -e SENTRY_DSN
-          before-script-linux: yum install -y systemd-devel
+          before-script-linux: apk add systemd-devel
         env:
           # Workaround ring 0.17 build issue
           CFLAGS_aarch64_unknown_linux_gnu: "-D__ARM_ARCH=8"
