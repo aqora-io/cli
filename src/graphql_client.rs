@@ -12,6 +12,8 @@ pub mod custom_scalars {
     pub type Semver = String;
     pub type UsernameOrID = String;
     pub type DateTime = chrono::DateTime<chrono::Utc>;
+    pub type UUID = uuid::Uuid;
+    pub type JSON = serde_json::Value;
 }
 
 pub use aqora_client::{Client as GraphQLClient, Error as GraphQLError};
