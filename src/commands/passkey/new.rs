@@ -1,27 +1,31 @@
+#[cfg(not(windows))]
+use super::ctap as platform;
+#[cfg(windows)]
+use super::windows as platform;
+
 use crate::{
-    error::Result,
+    commands::GlobalArgs,
+    error::{self, Result},
     graphql_client::{custom_scalars::*, GraphQLClient},
 };
 use clap::Args;
 use graphql_client::GraphQLQuery;
 use serde::Serialize;
-use tracing::info;
 use uuid::Uuid;
-use webauthn_authenticator_rs::{
-    ctap2::CtapAuthenticator,
-    prelude::{CreationChallengeResponse, RegisterPublicKeyCredential},
-    transport::{AnyTransport, TokenEvent, Transport as _},
-    ui::{Cli, UiCallback},
-    AuthenticatorBackend, WebauthnAuthenticator,
-};
+use webauthn_authenticator_rs::prelude::{CreationChallengeResponse, RegisterPublicKeyCredential};
+use webauthn_rs_proto::ResidentKeyRequirement;
 
-use crate::commands::GlobalArgs;
-
-/// Create a new passkey
 #[derive(Args, Debug, Serialize)]
+#[command(about = "Create a new passkey")]
 pub struct New {
-    /// The name of the passkey
+    #[arg(help = "The name of the passkey")]
     label: String,
+    #[cfg(all(feature = "passkey-hybrid", not(windows)))]
+    #[arg(
+        long,
+        help = "Create the passkey on a phone or tablet by scanning a QR code"
+    )]
+    phone: bool,
 }
 
 #[derive(GraphQLQuery)]
@@ -44,86 +48,71 @@ pub async fn start_passkey_registration(
     client: &GraphQLClient,
     label: String,
 ) -> Result<(Uuid, CreationChallengeResponse)> {
-    let start_registration = client
+    let registration = client
         .send::<StartPasskeyRegistration>(start_passkey_registration::Variables { label })
         .await?
-        .start_registration;
+        .start_passkey_registration;
 
-    let ceremony = start_registration.ceremony;
-    let ccr: CreationChallengeResponse =
-        serde_json::from_value(start_registration.options).expect("not the right object bnruhh");
+    let options = serde_json::from_value(registration.options).map_err(|err| {
+        error::system_with_internal(
+            "aqora sent passkey options that this version of the CLI does not understand",
+            "Update the aqora CLI and try again",
+            err,
+        )
+    })?;
 
-    Ok((ceremony, ccr))
+    Ok((registration.ceremony, options))
 }
 
 pub async fn finish_passkey_registration(
     client: &GraphQLClient,
     ceremony: Uuid,
-    register_public_key_credential: RegisterPublicKeyCredential,
+    credential: RegisterPublicKeyCredential,
 ) -> Result<()> {
-    let finish_registration = client
+    client
         .send::<FinishPasskeyRegistration>(finish_passkey_registration::Variables {
             ceremony,
-            credential: serde_json::to_value(register_public_key_credential)
-                .expect("should be able to serdifined"),
+            credential: serde_json::to_value(credential)?,
         })
-        .await?
-        .finish_registration;
-
-    println!("well registered: {:?}", finish_registration.label);
-
+        .await?;
     Ok(())
 }
 
-async fn select_transport<U: UiCallback>(ui: &U) -> impl AuthenticatorBackend + '_ {
-    use futures::StreamExt;
-
-    let reader = AnyTransport::new().await.unwrap();
-    info!("Using reader: {:?}", reader);
-
-    match reader.watch().await {
-        Ok(mut tokens) => {
-            while let Some(event) = tokens.next().await {
-                match event {
-                    TokenEvent::Added(token) => {
-                        let auth = CtapAuthenticator::new(token, ui).await;
-
-                        if let Some(auth) = auth {
-                            return auth;
-                        }
-                    }
-
-                    TokenEvent::EnumerationComplete => {
-                        info!("device enumeration completed without detecting a FIDO2 authenticator, connect one to authenticate!");
-                    }
-
-                    TokenEvent::Removed(_) => {}
-                }
-            }
-        }
-        Err(e) => panic!("Error: {e:?}"),
-    }
-
-    panic!("No tokens available!");
+fn require_discoverable(options: &mut CreationChallengeResponse) {
+    let selection = options
+        .public_key
+        .authenticator_selection
+        .get_or_insert_with(Default::default);
+    selection.require_resident_key = true;
+    selection.resident_key = Some(ResidentKeyRequirement::Required);
 }
 
 pub async fn new(args: New, global: GlobalArgs) -> Result<()> {
-    let ui = Cli {};
+    let origin = global.aqora_url()?;
     let client = global.graphql_client().await?;
 
-    // 1. start registration, get the creation challenge response
-    let (ceremony, options) = start_passkey_registration(&client, args.label).await?;
+    let (ceremony, mut options) = start_passkey_registration(&client, args.label.clone()).await?;
+    require_discoverable(&mut options);
 
-    // 2. select a backend to use a passkey
-    let mut u = select_transport(&ui).await;
+    #[cfg(all(feature = "passkey-hybrid", not(windows)))]
+    let credential = if args.phone {
+        super::ctap::register_with_phone(origin, options).await?
+    } else {
+        platform::register(origin, options).await?
+    };
+    #[cfg(not(all(feature = "passkey-hybrid", not(windows))))]
+    let credential = platform::register(origin, options).await?;
 
-    let reg = u
-        .do_registration(global.aqora_url().expect("should be here"), options)
-        .expect("should work");
+    finish_passkey_registration(&client, ceremony, credential)
+        .await
+        .map_err(|error| {
+            error::user_with_cause(
+                "Your device created the passkey, but aqora could not save it",
+                "Run the command again; the unused passkey can be deleted from your device",
+                error,
+            )
+        })?;
 
-    // 3. perform registration and send back the credential to graphql
-    // to finish registration.
-    let _ = finish_passkey_registration(&client, ceremony.clone(), reg).await;
-
+    println!("Passkey \"{}\" created", args.label);
     Ok(())
 }

@@ -1,5 +1,5 @@
 mutation StartPasskeyRegistration($label: String!) {
-  startRegistration(label: $label) {
+  startPasskeyRegistration(label: $label) {
     ceremony
     options
   }

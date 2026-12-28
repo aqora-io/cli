@@ -29,6 +29,10 @@ extension-module = [
     "pyo3/abi3",
     "pyo3/generate-import-lib",
 ]
+passkey-nfc = ["dep:pcsc", "webauthn-authenticator-rs/nfc"]
+passkey-bluetooth = ["webauthn-authenticator-rs/bluetooth"]
+passkey-hybrid = ["webauthn-authenticator-rs/cable"]
+passkey-all = ["passkey-nfc", "passkey-bluetooth", "passkey-hybrid"]
 
 [dependencies]
 aqora-client = { path = "client" }
@@ -125,7 +129,19 @@ tower = "0.5.2"
 tower-http = { version = "0.6.6", features = ["set-header", "trace"] }
 semver = { version = "1.0.26", features = ["serde"] }
 slug = "0.1.6"
-webauthn-authenticator-rs = { version = "0.6.3", features = ["qrcode", "ui-cli", "usb"] }
+webauthn-authenticator-rs = "0.6.3"
+pcsc = { version = "2.9", optional = true }
+serde_cbor_2 = "0.13.0"
+webauthn-rs-proto = "0.6.3"
+
+[target.'cfg(not(windows))'.dependencies]
+webauthn-authenticator-rs = { version = "0.6.3", features = ["usb"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["termios"] }
+
+[target.'cfg(windows)'.dependencies]
+webauthn-authenticator-rs = { version = "0.6.3", features = ["win10"] }
 
 [build-dependencies]
 toml_edit = "0.22"

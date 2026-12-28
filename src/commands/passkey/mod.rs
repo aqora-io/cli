@@ -1,5 +1,12 @@
+#[cfg(not(windows))]
+mod ctap;
+mod error;
 mod list;
 mod new;
+#[cfg(not(windows))]
+mod prompt;
+#[cfg(windows)]
+mod windows;
 
 use clap::Subcommand;
 use serde::Serialize;

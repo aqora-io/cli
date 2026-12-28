@@ -26,6 +26,7 @@ enum Action {
 	CREATE_FORUM
 	CREATE_OAUTH_2_CONFIG
 	CREATE_ORGANIZATION
+	CREATE_PASSKEY
 	CREATE_PROJECT_VERSION_APPROVAL
 	CREATE_SUBJECT_SUBSCRIPTION
 	CREATE_SUBMISSION_VERSION
@@ -48,6 +49,7 @@ enum Action {
 	DELETE_FORUM
 	DELETE_OAUTH_2_CONFIG
 	DELETE_ORGANIZATION
+	DELETE_PASSKEY
 	DELETE_PROJECT_VERSION_APPROVAL
 	DELETE_SUBJECT_SUBSCRIPTION
 	DELETE_TAG
@@ -87,6 +89,7 @@ enum Action {
 	READ_OAUTH_2_CONFIG
 	READ_OAUTH_2_CONFIG_SECRET
 	READ_PAPER_AUTHOR_EMAILS
+	READ_PASSKEY
 	READ_PROJECT_VERSION
 	READ_PROJECT_VERSION_APPROVAL
 	READ_PROJECT_VERSION_APPROVAL_SCORE
@@ -105,6 +108,7 @@ enum Action {
 	READ_WORKSPACE
 	READ_WORKSPACE_VERSION
 	REEVALUATE_COMPETITION
+	RENAME_PASSKEY
 	REMOVE_COMPETITION_JURY
 	REMOVE_COMPETITION_MEMBER
 	REMOVE_COMPETITION_STAGE
@@ -113,6 +117,7 @@ enum Action {
 	REMOVE_ORGANIZATION_MEMBER
 	REMOVE_PROVIDER_PLATFORM_MEMBER
 	REQUEST_PAPER_ASSESSMENT
+	REQUEST_PAPER_MATH_CHECK
 	SEND_COMPETITION_TEAM_REQUEST_MESSAGE
 	SET_COMPETITION_ORDERING_PRIORITY
 	SET_EVENT_ORDERING_PRIORITY
@@ -2547,14 +2552,18 @@ enum LocationKind {
 	HYBRID
 }
 
+"""
+The challenge a client must answer to log in with a passkey.
+"""
 type LoginChallenge {
+	"""
+	ID of the ceremony, to send back along with the answer.
+	"""
 	ceremony: UUID!
+	"""
+	Options to pass to `navigator.credentials.get()`.
+	"""
 	options: JSON!
-}
-
-type LoginOutcome {
-	entityId: UUID!
-	passkeyId: UUID!
 }
 
 input LoginUserInput {
@@ -2927,16 +2936,21 @@ type Mutation {
 	"""
 	requestPaperAssessment(id: ID!): Paper!
 	"""
+	Starts a Lean check of an arXiv paper that has none, or only a failed
+	one. It runs in the background: poll `Paper.mathCheck`.
+	"""
+	requestPaperMathCheck(id: ID!): Paper!
+	"""
 	Links the papers of the viewer's ORCID iD again, to pick up works
 	added to their ORCID record or to OpenAlex. It runs in the background.
 	"""
 	refreshOrcidPapers: User!
-	startRegistration(label: String!): RegistrationChallenge!
-	finishRegistration(ceremony: UUID!, credential: JSON!): PassKey!
-	renamePasskey(id: UUID!, label: String!): PassKey!
-	deletePasskey(id: UUID!): UUID!
-	startLogin: LoginChallenge!
-	finishLogin(ceremony: UUID!, credential: JSON!): LoginOutcome!
+	startPasskeyRegistration(label: String!): RegistrationChallenge!
+	finishPasskeyRegistration(ceremony: UUID!, credential: JSON!): Passkey!
+	renamePasskey(passkeyId: ID!, label: String!): Passkey!
+	deletePasskey(passkeyId: ID!): ID!
+	startPasskeyLogin: LoginChallenge!
+	finishPasskeyLogin(ceremony: UUID!, credential: JSON!): UserEdge!
 }
 
 """
@@ -3368,6 +3382,16 @@ type Paper implements Node {
 	"""
 	assessment: PaperAssessment
 	"""
+	Steps of the paper stated in Lean and checked on pisahub, once a check
+	was started: a listing day's own, or one a reader asked for.
+	"""
+	mathCheck: PaperMathCheck
+	"""
+	Whether `requestPaperMathCheck` would start a check: an arXiv paper
+	with none, or only a failed one, and today's requests aren't used up.
+	"""
+	mathCheckRequestable: Boolean!
+	"""
 	Whether `requestPaperAssessment` would start an assessment: the paper
 	has none, or only a failed one, and today's budget has room.
 	"""
@@ -3447,6 +3471,34 @@ enum PaperAssessmentStatus {
 	RUNNING
 	DONE
 	FAILED
+}
+
+"""
+A step of a paper that an LLM stated in Lean, and Lean checked.
+"""
+type PaperCheckedStatement {
+	"""
+	Where the paper makes the claim, e.g. "Lemma 3".
+	"""
+	location: String
+	"""
+	The claim in the paper's own terms.
+	"""
+	claim: String
+	"""
+	The Lean code that states it, its proof left as `sorry`.
+	"""
+	lean: String!
+	outcome: PaperStatementOutcome!
+	fidelity: PaperStatementFidelity!
+	"""
+	The review's reading of the statement against the paper.
+	"""
+	note: String
+	"""
+	Where pisahub shows the proof, the refutation or the latest attempt.
+	"""
+	url: String!
 }
 
 type PaperConnection {
@@ -3533,6 +3585,45 @@ enum PaperFlagKind {
 	LOCAL_ERROR
 }
 
+"""
+Steps of a paper that an LLM stated in Lean and tried to prove or refute
+on pisahub, and that a second reading found say what the paper says.
+Automated, so a statement can misread the paper; Lean's verdict on it is
+checked.
+"""
+type PaperMathCheck {
+	status: PaperMathCheckStatus!
+	"""
+	The statements shown, once the check is done; it can show none.
+	"""
+	statements: [PaperCheckedStatement!]!
+	model: String!
+	"""
+	The arXiv version the check read.
+	"""
+	arxivVersion: Int!
+}
+
+"""
+Where a paper's Lean check is.
+"""
+enum PaperMathCheckStatus {
+	"""
+	Waiting to start, within a couple of minutes.
+	"""
+	QUEUED
+	"""
+	An LLM is stating and checking steps, or reviewing them.
+	"""
+	RUNNING
+	DONE
+	FAILED
+	"""
+	arXiv has no LaTeX source to read, so nothing was checked.
+	"""
+	NO_SOURCE
+}
+
 input PaperQueryFilters {
 	"""
 	Matches titles, arXiv and OpenAlex identifiers, and abstracts
@@ -3547,6 +3638,42 @@ input PaperQueryFilters {
 	Ignored when searching: searches are ordered by relevance.
 	"""
 	order: PaperConnectionOrder! = FOR_YOU
+}
+
+"""
+How a statement relates to the paper's own claim, as the review read it.
+"""
+enum PaperStatementFidelity {
+	"""
+	What the paper says.
+	"""
+	FAITHFUL
+	"""
+	An instance or a restriction of the paper's claim.
+	"""
+	SPECIAL_CASE
+	"""
+	More than the paper says, which holds.
+	"""
+	STRONGER
+}
+
+"""
+What Lean made of a statement.
+"""
+enum PaperStatementOutcome {
+	"""
+	Proved, and checked by Lean's kernel.
+	"""
+	HOLDS
+	"""
+	Lean's kernel checked a proof of its negation.
+	"""
+	FAILS
+	"""
+	Neither proved nor refuted.
+	"""
+	OPEN
 }
 
 """
@@ -3587,7 +3714,7 @@ type PaperVersion {
 """
 PassKey registered by an entity
 """
-type PassKey {
+type Passkey {
 	"""
 	When the passkey was added by the entity.
 	"""
@@ -3601,9 +3728,10 @@ type PassKey {
 	"""
 	label: String!
 	id: ID!
+	viewerCan(action: Action!, asEntity: UsernameOrID): Boolean!
 }
 
-type PassKeyConnection {
+type PasskeyConnection {
 	"""
 	Information to aid in pagination.
 	"""
@@ -3611,21 +3739,21 @@ type PassKeyConnection {
 	"""
 	A list of edges.
 	"""
-	edges: [PassKeyEdge!]!
+	edges: [PasskeyEdge!]!
 	"""
 	A list of nodes.
 	"""
-	nodes: [PassKey!]!
+	nodes: [Passkey!]!
 }
 
 """
 An edge in a connection.
 """
-type PassKeyEdge {
+type PasskeyEdge {
 	"""
 	The item at the end of the edge
 	"""
-	node: PassKey!
+	node: Passkey!
 	"""
 	A cursor for use in pagination
 	"""
@@ -4138,8 +4266,17 @@ type Query {
 	paperByExternalId(id: String!): Paper
 }
 
+"""
+The challenge a client must answer to register a passkey.
+"""
 type RegistrationChallenge {
+	"""
+	ID of the ceremony, to send back along with the answer.
+	"""
 	ceremony: UUID!
+	"""
+	Options to pass to `navigator.credentials.create()`.
+	"""
 	options: JSON!
 }
 
@@ -5081,7 +5218,7 @@ type User implements Entity & Node {
 	"""
 	PassKeys linked to this user.
 	"""
-	passkeys(after: String, before: String, first: Int, last: Int): PassKeyConnection!
+	passkeys(after: String, before: String, first: Int, last: Int): PasskeyConnection!
 	"""
 	How many papers the user bookmarked. Bookmarks are private, so this
 	is null for anyone but the user.
