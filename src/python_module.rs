@@ -127,6 +127,7 @@ fn qio_build_model_payload(
             options: None,
         }),
         wasm_module,
+        data: None,
     }
     .to_json_str()
     .map_err(|error| PyValueError::new_err(error.to_string()))
@@ -1022,6 +1023,10 @@ pub fn aqora(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
         (
             "QIO_RESULT_QSYS_RESULT_JSON_V1",
             QuantumProgramResultSerializationFormat::QsysResultJsonV1,
+        ),
+        (
+            "QIO_RESULT_PERCEVAL_RESULT_JSON_V1",
+            QuantumProgramResultSerializationFormat::PercevalResultJsonV1,
         ),
     ] {
         m.add(name, format as u16)?;

@@ -113,6 +113,7 @@ enum Action {
 	REMOVE_ORGANIZATION_MEMBER
 	REMOVE_PROVIDER_PLATFORM_MEMBER
 	REQUEST_PAPER_ASSESSMENT
+	REQUEST_PAPER_MATH_CHECK
 	SEND_COMPETITION_TEAM_REQUEST_MESSAGE
 	SET_COMPETITION_ORDERING_PRIORITY
 	SET_EVENT_ORDERING_PRIORITY
@@ -549,6 +550,22 @@ enum Badge {
 	Q-volution Hackathon 2026 -- Option Pricing in Finance
 	"""
 	QVOLUTION_26_FINANCE
+	"""
+	GIC 2026 Mitsubishi
+	"""
+	GIC26_MITSUBISHI
+	"""
+	GIC 2026 Qbraid Mitre Jones
+	"""
+	GIC26_QBRAID_MITRE_JONES
+	"""
+	GIC 2026 Quantum Computing Inc
+	"""
+	GIC26_QUANTUM_COMPUTING_INC
+	"""
+	GIC 2026 US DOE
+	"""
+	GIC26USDOE
 	UNKNOWN
 }
 
@@ -659,7 +676,8 @@ input CloneWorkspaceVersionInput {
 	Visibility for the target workspace when it is *created* (the target
 	owner has no workspace with the target slug). Ignored when cloning into
 	an existing workspace, whose own visibility is preserved. Defaults to
-	the source workspace's visibility.
+	the source workspace's visibility. A clone of a private workspace must
+	be private, whether the target workspace is created or existing.
 	"""
 	private: Boolean
 }
@@ -1976,6 +1994,16 @@ type EventCompetition implements Node {
 	id: ID!
 	competition: Competition!
 	event: Event!
+	"""
+	Whether the members of the competition can read the event. Only the
+	members of a private competition can.
+	"""
+	membersCanReadEvent: Boolean!
+	"""
+	Whether the members of the event can read the competition. Only the
+	members of a private event can.
+	"""
+	eventMembersCanReadCompetition: Boolean!
 	viewerCan(action: Action!, asEntity: UsernameOrID): Boolean!
 }
 
@@ -2283,6 +2311,18 @@ enum EventStatus {
 	ACTIVE
 	CLOSED
 	UPCOMING
+}
+
+enum ExperienceLevel {
+	INTERN
+	JUNIOR
+	MID
+	SENIOR
+	LEAD
+	PRINCIPAL
+	MANAGER
+	DIRECTOR
+	EXECUTIVE
 }
 
 type FileBrowser {
@@ -2607,6 +2647,8 @@ type Mutation {
 	addEventCompetition(eventId: ID!, competitionId: ID!): EventCompetitionEdge!
 	removeEventCompetition(id: ID!): ID!
 	pinEventCompetition(eventId: ID!, competitionId: ID!): EventCompetitionEdge!
+	updateEventCompetition(eventId: ID!, competitionId: ID!, membersCanReadEvent: Boolean!): EventCompetitionEdge!
+	updateCompetitionEvent(competitionId: ID!, eventId: ID!, eventMembersCanReadCompetition: Boolean!): EventCompetitionEdge!
 	createProjectVersionFileMultipartUpload(id: ID!, chunks: [Int!]! = [] @deprecated, contentType: String = null @deprecated): CreateMultipartUploadResponse!
 	uploadProjectVersionFilePart(id: ID!, uploadId: String!, chunk: Int!, chunkLen: Int!): Url!
 	completeProjectVersionFileMultipartUpload(id: ID!, uploadId: String!, eTags: [String!]!): ProjectVersionFile!
@@ -2841,6 +2883,19 @@ type Mutation {
 	`workspaceImportStatus`.
 	"""
 	importWorkspaceVersionFile(id: ID!, input: ImportWorkspaceVersionFileInput!): WorkspaceImport!
+	"""
+	Grant a competition (track) read access to a workspace. Everyone who can
+	read the competition can then read the workspace's published versions,
+	even while it is private, and the competition can use them as templates.
+	"""
+	addWorkspaceReaderCompetition(workspaceId: ID!, competitionId: ID!): WorkspaceReaderCompetitionConnectionEdge!
+	"""
+	Revoke a competition's (track's) read access to a workspace, even one
+	the viewer can no longer read. While the workspace is private, its
+	versions also stop being templates of that competition. Returns the
+	revoked `WorkspaceReaderCompetition`'s id.
+	"""
+	removeWorkspaceReaderCompetition(workspaceId: ID!, competitionId: ID!): ID!
 	createAnnouncement(input: CreateAnnouncementInput!): Announcement!
 	hideAnnouncement(announcementId: ID!): Announcement!
 	"""
@@ -2862,6 +2917,11 @@ type Mutation {
 	one. It runs in the background: poll `Paper.assessment`.
 	"""
 	requestPaperAssessment(id: ID!): Paper!
+	"""
+	Starts a Lean check of an arXiv paper that has none, or only a failed
+	one. It runs in the background: poll `Paper.mathCheck`.
+	"""
+	requestPaperMathCheck(id: ID!): Paper!
 	"""
 	Links the papers of the viewer's ORCID iD again, to pick up works
 	added to their ORCID record or to OpenAlex. It runs in the background.
@@ -3298,6 +3358,16 @@ type Paper implements Node {
 	"""
 	assessment: PaperAssessment
 	"""
+	Steps of the paper stated in Lean and checked on pisahub, once a check
+	was started: a listing day's own, or one a reader asked for.
+	"""
+	mathCheck: PaperMathCheck
+	"""
+	Whether `requestPaperMathCheck` would start a check: an arXiv paper
+	with none, or only a failed one, and today's requests aren't used up.
+	"""
+	mathCheckRequestable: Boolean!
+	"""
 	Whether `requestPaperAssessment` would start an assessment: the paper
 	has none, or only a failed one, and today's budget has room.
 	"""
@@ -3379,6 +3449,34 @@ enum PaperAssessmentStatus {
 	FAILED
 }
 
+"""
+A step of a paper that an LLM stated in Lean, and Lean checked.
+"""
+type PaperCheckedStatement {
+	"""
+	Where the paper makes the claim, e.g. "Lemma 3".
+	"""
+	location: String
+	"""
+	The claim in the paper's own terms.
+	"""
+	claim: String
+	"""
+	The Lean code that states it, its proof left as `sorry`.
+	"""
+	lean: String!
+	outcome: PaperStatementOutcome!
+	fidelity: PaperStatementFidelity!
+	"""
+	The review's reading of the statement against the paper.
+	"""
+	note: String
+	"""
+	Where pisahub shows the proof, the refutation or the latest attempt.
+	"""
+	url: String!
+}
+
 type PaperConnection {
 	"""
 	Information to aid in pagination.
@@ -3399,9 +3497,10 @@ enum PaperConnectionOrder {
 	"""
 	Recent papers like the ones the viewer wrote (linked through their
 	ORCID iD or a verified email), bookmarked or opened, which count in
-	that order, leaving those out: the newest listing first, with closer
-	matches lifted. Trending when signed out, without any such papers,
-	with `bookmarked`, or when the vector index fails.
+	that order, leaving out those seen before the browsing session, which
+	ends after 30 minutes without a page or 4 hours in: the newest listing
+	first, with closer matches lifted. Trending when signed out, without
+	any such papers, with `bookmarked`, or when the vector index fails.
 	"""
 	FOR_YOU
 	"""
@@ -3462,6 +3561,45 @@ enum PaperFlagKind {
 	LOCAL_ERROR
 }
 
+"""
+Steps of a paper that an LLM stated in Lean and tried to prove or refute
+on pisahub, and that a second reading found say what the paper says.
+Automated, so a statement can misread the paper; Lean's verdict on it is
+checked.
+"""
+type PaperMathCheck {
+	status: PaperMathCheckStatus!
+	"""
+	The statements shown, once the check is done; it can show none.
+	"""
+	statements: [PaperCheckedStatement!]!
+	model: String!
+	"""
+	The arXiv version the check read.
+	"""
+	arxivVersion: Int!
+}
+
+"""
+Where a paper's Lean check is.
+"""
+enum PaperMathCheckStatus {
+	"""
+	Waiting to start, within a couple of minutes.
+	"""
+	QUEUED
+	"""
+	An LLM is stating and checking steps, or reviewing them.
+	"""
+	RUNNING
+	DONE
+	FAILED
+	"""
+	arXiv has no LaTeX source to read, so nothing was checked.
+	"""
+	NO_SOURCE
+}
+
 input PaperQueryFilters {
 	"""
 	Matches titles, arXiv and OpenAlex identifiers, and abstracts
@@ -3476,6 +3614,42 @@ input PaperQueryFilters {
 	Ignored when searching: searches are ordered by relevance.
 	"""
 	order: PaperConnectionOrder! = FOR_YOU
+}
+
+"""
+How a statement relates to the paper's own claim, as the review read it.
+"""
+enum PaperStatementFidelity {
+	"""
+	What the paper says.
+	"""
+	FAITHFUL
+	"""
+	An instance or a restriction of the paper's claim.
+	"""
+	SPECIAL_CASE
+	"""
+	More than the paper says, which holds.
+	"""
+	STRONGER
+}
+
+"""
+What Lean made of a statement.
+"""
+enum PaperStatementOutcome {
+	"""
+	Proved, and checked by Lean's kernel.
+	"""
+	HOLDS
+	"""
+	Lean's kernel checked a proof of its negation.
+	"""
+	FAILS
+	"""
+	Neither proved nor refuted.
+	"""
+	OPEN
 }
 
 """
@@ -3699,6 +3873,7 @@ enum ProjectVersionStatus {
 enum Provider {
 	SCALEWAY
 	NEXUS
+	QUANDELA
 }
 
 type ProviderJob implements Node {
@@ -3932,6 +4107,8 @@ enum QuantumProgramFormat {
 	PULSER_SEQUENCE_JSON_V1
 	TKET_CIRCUIT_JSON_V1
 	HUGR_V1
+	KICKMIX_KMX_V2
+	KICKMIX_KMB_V2
 }
 
 type Query {
@@ -4089,6 +4266,25 @@ interface Rewardable {
 	rewards(before: String, after: String, first: Int, last: Int): RewardConnection!
 }
 
+enum Role {
+	SOFTWARE_ENGINEER
+	TEST_ENGINEER
+	HARDWARE_ENGINEER
+	RF_ENGINEER
+	SYSTEMS_ENGINEER
+	RESEARCH_ENGINEER
+	RESEARCH_SCIENTIST
+	TECHNICIAN
+	POSTDOCTORAL_RESEARCHER
+	PROFESSOR
+	STUDENT
+	PRODUCT_MANAGER
+	OPERATIONS_MANAGER
+	TRAINING_SPECIALIST
+	SALES_ENGINEER
+	MARKETING_MANAGER
+}
+
 enum RunnerCommand {
 	EDIT
 	RUN
@@ -4102,6 +4298,7 @@ enum Scope {
 	READ_DATASET
 	READ_PROJECT
 	READ_WORKSPACE
+	WRITE_WORKSPACE
 	PROVIDER
 	READ_STORAGE
 	WRITE_STORAGE
@@ -4131,6 +4328,8 @@ input SignupUserInput {
 	bio: String
 	image: Upload
 	signup: SignupInput!
+	role: Role
+	experienceLevel: ExperienceLevel
 	subscribePromotionalNewsletter: Boolean
 }
 
@@ -4358,11 +4557,23 @@ type Subscription {
 	but don't share its owner entity — get live updates too.
 	"""
 	newProviderJobs(entityId: ID, workspaceVersionId: ID): ProviderJob!
+	"""
+	Existing jobs as they change (status, results, cost), scoped like
+	`newProviderJobs`.
+	"""
+	updatedProviderJobs(entityId: ID, workspaceVersionId: ID): ProviderJob!
+	"""
+	The job now and on every change, until it settles: once it has
+	completed with its results stored, or failed, or was cancelled, nothing
+	about it changes any more and the subscription ends.
+	"""
+	providerJobStatus(id: ID!): ProviderJob!
 	workspaceRunnerStatus(id: ID!): WorkspaceRunner!
 	"""
 	The import's status, now and on every change until it ends.
 	"""
 	workspaceImportStatus(id: ID!): WorkspaceImport!
+	workspaceVersionUpdate(workspaceVersionId: ID!): WorkspaceVersionUpdate!
 }
 
 type Tag implements Node {
@@ -4804,6 +5015,8 @@ input UpdateUserInput {
 	email: String
 	jobTitle: String
 	organization: String
+	role: Role
+	experienceLevel: ExperienceLevel
 }
 
 input UpdateWorkspaceInput {
@@ -4879,6 +5092,8 @@ type User implements Entity & Node {
 	emailVerified: Boolean!
 	jobTitle: String
 	organization: String
+	role: Role
+	experienceLevel: ExperienceLevel
 	image: Url
 	imageThumbnail: Url
 	"""
@@ -5087,9 +5302,15 @@ type Workspace implements Votable & ForumOwner & Node & Taggable {
 	tags(after: String, before: String, first: Int, last: Int): TaggableConnection!
 	"""
 	The competition (track) this workspace derives from, if any: the track
-	of its most recently created track-linked version.
+	of its most recently created track-linked version. Null when the viewer
+	can't read it.
 	"""
 	fromCompetition: Competition
+	"""
+	Whether a version of this workspace was cloned from another, private
+	workspace, in which case this workspace cannot be made public.
+	"""
+	clonedFromPrivate: Boolean!
 	"""
 	The notebook opened by default, as a path in the workspace. Auto-detected
 	for dataset and legacy workspaces; versioned workspaces set it per version.
@@ -5116,6 +5337,19 @@ type Workspace implements Votable & ForumOwner & Node & Taggable {
 	workspace, filtered to submissions the viewer is allowed to read.
 	"""
 	submissions(after: String, before: String, first: Int, last: Int): SubmissionConnection!
+	"""
+	Whether the workspace keeps its content in versions. Dataset and legacy
+	workspaces don't, and can't grant competitions read access.
+	"""
+	versioned: Boolean!
+	"""
+	The competitions (tracks) this workspace granted read access to.
+	Everyone who can read one of them can read this workspace's published
+	versions, even while it is private, and the competition can use them as
+	templates. A grant to a competition the viewer can no longer read is
+	still listed, with a null `competition`, so it can be revoked.
+	"""
+	readerCompetitions(after: String, before: String, first: Int, last: Int): WorkspaceReaderCompetitionConnection!
 }
 
 type WorkspaceConnection {
@@ -5142,6 +5376,11 @@ input WorkspaceConnectionFilters {
 	version. Omit for no filter.
 	"""
 	hasPublishedVersion: Boolean
+	"""
+	Only workspaces this competition (track) can use as templates: public
+	ones and private ones that granted it read access.
+	"""
+	templateFor: ID
 	order: WorkspaceConnectionOrder! = CREATED_AT
 	sortDirection: WorkspaceConnectionSortDirection! = DESCENDING
 }
@@ -5217,6 +5456,48 @@ enum WorkspaceImportStatus {
 enum WorkspacePythonRuntime {
 	UV
 	CONDA
+}
+
+type WorkspaceReaderCompetition {
+	id: ID!
+	"""
+	The granted competition's id, even when the viewer can no longer read
+	the competition itself.
+	"""
+	competitionId: ID!
+	"""
+	The granted competition, or null when the viewer can't read it.
+	"""
+	competition: Competition
+}
+
+type WorkspaceReaderCompetitionConnection {
+	"""
+	Information to aid in pagination.
+	"""
+	pageInfo: PageInfo!
+	"""
+	A list of edges.
+	"""
+	edges: [WorkspaceReaderCompetitionConnectionEdge!]!
+	"""
+	A list of nodes.
+	"""
+	nodes: [WorkspaceReaderCompetition!]!
+}
+
+"""
+An edge in a connection.
+"""
+type WorkspaceReaderCompetitionConnectionEdge {
+	"""
+	The item at the end of the edge
+	"""
+	node: WorkspaceReaderCompetition!
+	"""
+	A cursor for use in pagination
+	"""
+	cursor: String!
 }
 
 type WorkspaceRunner implements Node {
@@ -5317,10 +5598,12 @@ type WorkspaceUnknownEntry implements WorkspaceEntry {
 }
 
 type WorkspaceVersion implements Node {
+	bibtex: String
 	version: Semver!
 	latest: Boolean!
 	createdAt: DateTime!
 	publishedAt: DateTime
+	gitCommitOid: String
 	id: ID!
 	viewerCan(action: Action!, asEntity: UsernameOrID): Boolean!
 	workspace: Workspace!
@@ -5330,15 +5613,15 @@ type WorkspaceVersion implements Node {
 	"""
 	submissions(after: String, before: String, first: Int, last: Int): SubmissionConnection!
 	"""
-	The version this one was cloned/restored from, if any. Null when the
-	version wasn't cloned, the source version has been deleted, or the
-	viewer cannot read the source.
+	The version this one was cloned/restored from, if any; once that is
+	deleted, the version it was cloned from in turn. Null when the version
+	wasn't cloned, no source remains, or the viewer cannot read the source.
 	"""
 	clonedFrom: WorkspaceVersion
 	"""
 	The competition (track) whose template this version derives from, if
-	any. Null when the version has no track provenance or the track has
-	been deleted.
+	any. Null when the version has no track provenance, the track has been
+	deleted, or the viewer can't read it.
 	"""
 	fromCompetition: Competition
 	"""
@@ -5368,6 +5651,7 @@ type WorkspaceVersion implements Node {
 	`lib.py` from this version's files, else the overview notebook.
 	"""
 	libNotebook: String
+	doi: DOI
 }
 
 type WorkspaceVersionConnection {
@@ -5414,6 +5698,16 @@ input WorkspaceVersionQueryFilters {
 	published: Boolean = null
 	order: WorkspaceVersionConnectionOrder! = CREATED_AT
 	sortDirection: WorkspaceVersionConnectionSortDirection! = DESCENDING
+}
+
+enum WorkspaceVersionStatus {
+	IDLE
+	GENERATING_DOI
+}
+
+type WorkspaceVersionUpdate {
+	status: WorkspaceVersionStatus!
+	workspaceVersion: WorkspaceVersion!
 }
 
 """

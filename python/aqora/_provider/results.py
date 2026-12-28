@@ -200,6 +200,20 @@ class ProviderResult:
                 f"Result {self.index} is not a valid CUDA-Q sample payload: {error}"
             ) from error
 
+    def to_perceval_result(self) -> dict[str, Any]:
+        """A Quandela result as Perceval reads it: a dict whose `results` is a
+        `BSCount` (detected Fock states and their counts), beside performance
+        figures such as `physical_perf`."""
+        self._require_format(wire.RESULT_PERCEVAL_RESULT_JSON_V1, "a Perceval result")
+        try:
+            from perceval.serialization import deserialize
+        except ImportError as exc:
+            raise ImportError(
+                "Parsing Perceval results requires the `perceval-quandela` "
+                "package. Install `aqora[perceval]` to use this method."
+            ) from exc
+        return deserialize(json.loads(self.raw), strict=False)
+
     def counts(self) -> dict[str, int]:
         """Measurement counts, normalized across every result format.
 
@@ -207,6 +221,8 @@ class ProviderResult:
         their values with a space in label order, matching qiskit's convention
         for multiple classical registers. Counts are always joint over the
         registers of a shot, never a product of per-register marginals.
+        Photonic (Perceval) results are keyed by Fock state instead, e.g.
+        `|1,0>`.
         """
         if self.error is not None:
             raise RuntimeError(f"Result {self.index} failed: {self.error}")
@@ -301,6 +317,16 @@ def _cudaq_counts(result: ProviderResult) -> dict[str, int]:
     )
 
 
+def _perceval_counts(result: ProviderResult) -> dict[str, int]:
+    counts = result.to_perceval_result().get("results")
+    if counts is None:
+        raise ValueError(
+            f"Result {result.index} carries no `results` counts; "
+            "use `to_perceval_result()` to inspect it"
+        )
+    return {str(state): int(count) for state, count in counts.items()}
+
+
 _COUNTS_BY_FORMAT: dict[int, Callable[[ProviderResult], dict[str, int]]] = {
     wire.RESULT_PYTKET_BACKEND_RESULT_JSON_V1: _pytket_counts,
     wire.RESULT_QSYS_RESULT_JSON_V1: _qsys_counts,
@@ -308,4 +334,5 @@ _COUNTS_BY_FORMAT: dict[int, Callable[[ProviderResult], dict[str, int]]] = {
     wire.RESULT_QISKIT_RESULT_JSON_V1: _qiskit_counts,
     wire.RESULT_CIRQ_RESULT_JSON_V1: _cirq_counts,
     wire.RESULT_CUDAQ_SAMPLE_RESULT_JSON_V1: _cudaq_counts,
+    wire.RESULT_PERCEVAL_RESULT_JSON_V1: _perceval_counts,
 }

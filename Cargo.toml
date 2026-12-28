@@ -68,7 +68,7 @@ pyo3-async-runtimes = { version = "0.28", features = [
     "attributes",
     "tokio-runtime",
 ] }
-qio = { git = "https://github.com/aqora-io/qio-rs", rev = "492b2c3c5e4565a319d29c6e184036540f753938" }
+qio = { git = "https://github.com/aqora-io/qio-rs", rev = "e989390ee8aa3a2528fd49facebf038d75c4f14b" }
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = [
     "stream",

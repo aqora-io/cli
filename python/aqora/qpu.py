@@ -92,7 +92,8 @@ class QPU:
         """Upload one or more programs as a model, to run as many jobs as needed.
 
         `programs` is a single program, or a list or tuple of them. Accepted
-        programs are qiskit `QuantumCircuit`s, pytket `Circuit`s,
+        programs are qiskit `QuantumCircuit`s, pytket `Circuit`s, Perceval
+        `Experiment`s and `Processor`s (Quandela platforms),
         `@guppy`-decorated functions, hugr `Package`s, raw HUGR envelope or QIR
         bitcode bytes, and QASM source.
 

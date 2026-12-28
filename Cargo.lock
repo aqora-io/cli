@@ -4004,8 +4004,8 @@ dependencies = [
 
 [[package]]
 name = "qio"
-version = "0.1.0"
-source = "git+https://github.com/aqora-io/qio-rs?rev=492b2c3c5e4565a319d29c6e184036540f753938#492b2c3c5e4565a319d29c6e184036540f753938"
+version = "0.2.0"
+source = "git+https://github.com/aqora-io/qio-rs?rev=e989390ee8aa3a2528fd49facebf038d75c4f14b#e989390ee8aa3a2528fd49facebf038d75c4f14b"
 dependencies = [
  "base64 0.22.1",
  "flate2",

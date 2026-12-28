@@ -82,7 +82,8 @@ class Source:
     """A program normalized into the shape its encoders expect.
 
     `kind` selects the encoder table. `program` is a framework circuit for
-    `qiskit`/`pytket`, HUGR envelope bytes for `hugr`, and an already-encoded
+    `qiskit`/`pytket`, a Perceval `Experiment` for `perceval`, HUGR envelope
+    bytes for `hugr`, and an already-encoded
     serialization string for `raw` (whose only reachable format is
     `native_format`).
     """
@@ -133,14 +134,23 @@ def _qasm_format(text: str) -> int | None:
 def detect(program: Any) -> Source:
     """Normalize any accepted program into a `Source`.
 
-    Accepts a qiskit `QuantumCircuit`, a pytket `Circuit`, a `@guppy`-decorated
-    function, a hugr `Package`, raw HUGR envelope or QIR bitcode bytes, QASM
-    source text, or a base64 string of either binary encoding.
+    Accepts a qiskit `QuantumCircuit`, a pytket `Circuit`, a Perceval
+    `Experiment` or `Processor`, a `@guppy`-decorated function, a hugr
+    `Package`, raw HUGR envelope or QIR bitcode bytes, QASM source text, or a
+    base64 string of either binary encoding.
     """
     if _is_instance_of(program, "qiskit", "QuantumCircuit"):
         return Source("qiskit", program, wire.PROGRAM_QASM_V3)
     if _is_instance_of(program, "pytket", "Circuit"):
         return Source("pytket", program, wire.PROGRAM_TKET_CIRCUIT_JSON_V1)
+    if _is_instance_of(program, "perceval", "Experiment"):
+        return Source("perceval", program, wire.PROGRAM_PERCEVAL_CIRCUIT_JSON_V1)
+    if _is_instance_of(program, "perceval", "Processor"):
+        # A processor wraps the experiment it runs: its circuit, input state
+        # and filters.
+        return Source(
+            "perceval", program.experiment, wire.PROGRAM_PERCEVAL_CIRCUIT_JSON_V1
+        )
 
     # A `@guppy`-decorated function compiles to a hugr `Package`, which
     # serializes to a HUGR envelope; both collapse to the same envelope bytes.
@@ -167,9 +177,10 @@ def detect(program: Any) -> Source:
             ) from exc
     else:
         raise TypeError(
-            "`program` must be a qiskit QuantumCircuit, a pytket Circuit, a guppy "
-            "function, a hugr Package, HUGR envelope bytes, QIR bitcode bytes, "
-            "QASM source, or a base64 string of either binary encoding"
+            "`program` must be a qiskit QuantumCircuit, a pytket Circuit, a "
+            "Perceval Experiment or Processor, a guppy function, a hugr Package, "
+            "HUGR envelope bytes, QIR bitcode bytes, QASM source, or a base64 "
+            "string of either binary encoding"
         )
 
     if raw.startswith(_HUGR_MAGIC):
@@ -242,6 +253,15 @@ def _pytket_qir(circuit: Any) -> str:
     return base64.b64encode(bitcode).decode("ascii")
 
 
+def _perceval_payload(experiment: Any) -> str:
+    """The Quandela job payload sampling `experiment`, as Perceval builds it.
+
+    `max_shots` is left out: the platform sets it from the job's shots.
+    """
+    generator = _require("perceval.runtime", "perceval").PayloadGenerator
+    return json.dumps(generator.generate_payload("sample_count", experiment)["payload"])
+
+
 def _hugr_envelope(envelope: bytes) -> str:
     return base64.b64encode(envelope).decode("ascii")
 
@@ -263,6 +283,9 @@ ENCODERS: dict[str, dict[int, Callable[[Any], str]]] = {
         wire.PROGRAM_TKET_CIRCUIT_JSON_V1: _pytket_tket_json,
         wire.PROGRAM_QASM_V2: _pytket_qasm2,
         wire.PROGRAM_QIR_V1: _pytket_qir,
+    },
+    "perceval": {
+        wire.PROGRAM_PERCEVAL_CIRCUIT_JSON_V1: _perceval_payload,
     },
     "hugr": {
         wire.PROGRAM_HUGR_V1: _hugr_envelope,

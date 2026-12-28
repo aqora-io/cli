@@ -18,7 +18,7 @@ import aqora._aqora as _AQORA_NATIVE
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1] / "python" / "aqora"
 
-_FAKE_MODULE_PREFIXES = ("aqora.", "qiskit", "pytket", "pyqir", "hugr", "cirq")
+_FAKE_MODULE_PREFIXES = ("aqora.", "qiskit", "pytket", "pyqir", "hugr", "cirq", "perceval")
 
 HUGR_ENVELOPE = b"HUGR\x00fake-envelope"
 QIR_BITCODE = b"BC\xc0\xdefake-bitcode"
@@ -132,6 +132,45 @@ def _install_hugr_qir(convert=None) -> None:
     module = types.ModuleType("hugr_qir.hugr_to_qir")
     module.to_qir_bytes = convert or (lambda envelope, **_: QIR_BITCODE)
     sys.modules["hugr_qir.hugr_to_qir"] = module
+
+
+class FakeExperiment:
+    def __init__(self, name: str = "exp") -> None:
+        self.name = name
+
+
+class FakeProcessor:
+    def __init__(self, experiment: FakeExperiment) -> None:
+        self.experiment = experiment
+
+
+def _install_perceval(*, runtime=True, serialization=None) -> list:
+    """Register a fake `perceval`; returns the `generate_payload` calls."""
+    calls: list = []
+    perceval = types.ModuleType("perceval")
+    perceval.__path__ = []
+    perceval.Experiment = FakeExperiment
+    perceval.Processor = FakeProcessor
+    sys.modules["perceval"] = perceval
+    if runtime:
+        module = types.ModuleType("perceval.runtime")
+
+        class PayloadGenerator:
+            @staticmethod
+            def generate_payload(command, experiment):
+                calls.append((command, experiment))
+                return {
+                    "pcvl_version": "1.3.2",
+                    "payload": {"command": command, "experiment": f":PCVL:{experiment.name}"},
+                }
+
+        module.PayloadGenerator = PayloadGenerator
+        sys.modules["perceval.runtime"] = module
+    if serialization is not None:
+        module = types.ModuleType("perceval.serialization")
+        module.deserialize = serialization
+        sys.modules["perceval.serialization"] = module
+    return calls
 
 
 # --- fake GraphQL client ---------------------------------------------------
@@ -392,6 +431,37 @@ def test_detect_pytket_circuit(formats, wire):
     source = formats.detect(FakePytketCircuit())
     assert source.kind == "pytket"
     assert source.native_format == wire.PROGRAM_TKET_CIRCUIT_JSON_V1
+
+
+def test_detect_perceval_experiment_and_processor(formats, wire):
+    _install_perceval()
+    experiment = FakeExperiment()
+    for program in (experiment, FakeProcessor(experiment)):
+        source = formats.detect(program)
+        assert source.kind == "perceval"
+        assert source.program is experiment
+        assert source.native_format == wire.PROGRAM_PERCEVAL_CIRCUIT_JSON_V1
+
+
+def test_perceval_encodes_a_sampling_payload_without_shots(formats, wire):
+    calls = _install_perceval()
+    experiment = FakeExperiment("bs")
+    encoded, chosen = formats.encode(
+        [formats.detect(experiment)], [wire.PROGRAM_PERCEVAL_CIRCUIT_JSON_V1]
+    )
+    assert chosen == wire.PROGRAM_PERCEVAL_CIRCUIT_JSON_V1
+    assert calls == [("sample_count", experiment)]
+    ((payload, _),) = encoded
+    # The platform sets `max_shots` from the job.
+    assert json.loads(payload) == {"command": "sample_count", "experiment": ":PCVL:bs"}
+
+
+def test_perceval_needs_its_extra(formats, wire):
+    _install_perceval(runtime=False)
+    with pytest.raises(ValueError, match=r"aqora\[perceval\]"):
+        formats.encode(
+            [formats.detect(FakeExperiment())], [wire.PROGRAM_PERCEVAL_CIRCUIT_JSON_V1]
+        )
 
 
 @pytest.mark.parametrize(
@@ -1163,6 +1233,25 @@ def test_counts_from_cudaq_rejects_a_truncated_payload(results, wire):
     )
     with pytest.raises(ValueError, match="truncated"):
         result.counts()
+
+
+def test_counts_from_perceval(results, wire):
+    class State:
+        def __init__(self, text: str) -> None:
+            self.text = text
+
+        def __str__(self) -> str:
+            return self.text
+
+    def deserialize(data, strict=True):
+        assert data["results"] == ":PCVL:BSCount:{|1,0>=5;|0,1>=3}"
+        return {**data, "results": {State("|1,0>"): 5, State("|0,1>"): 3}}
+
+    _install_perceval(serialization=deserialize)
+    raw = json.dumps({"results": ":PCVL:BSCount:{|1,0>=5;|0,1>=3}", "physical_perf": 1})
+    result = _result(results, wire.RESULT_PERCEVAL_RESULT_JSON_V1, raw)
+    assert result.counts() == {"|1,0>": 5, "|0,1>": 3}
+    assert result.to_perceval_result()["physical_perf"] == 1
 
 
 def test_counts_from_qsys(results, wire):
